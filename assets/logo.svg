@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <defs>
+    <linearGradient id="shieldGrad" x1="36" y1="28" x2="220" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#3B82F6"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <linearGradient id="checkGrad" x1="88" y1="104" x2="172" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+  </defs>
+  <path d="M128 28L46 62V122C46 175.5 81.2 215.8 128 228C174.8 215.8 210 175.5 210 122V62L128 28Z"
+        fill="#0F172A" fill-opacity="0.88" stroke="url(#shieldGrad)" stroke-width="12" stroke-linejoin="round"/>
+  <path d="M84 106L68 124L84 142" stroke="#94A3B8" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M172 106L188 124L172 142" stroke="#94A3B8" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M98 126L119 147L160 102" stroke="url(#checkGrad)" stroke-width="14" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

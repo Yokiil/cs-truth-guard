@@ -1,0 +1,12 @@
+{
+  "name": "cs-truth-guard",
+  "displayName": "CS & AI Truth Guard",
+  "version": "0.1.0",
+  "description": "Anti-hallucination guardrail plugin & agent skill for Computer Science and AI/LLM workflows: tiered epistemic routing, local Python/CLI introspection, and primary-source grounding.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "严谨核查本机 Python/AI 环境版本，并验证某个函数或类的真实签名",
+    "对比两个大模型推理框架的技术差异，要求所有结论基于一手官方文档或论文",
+    "用本机实跑脚本验证一段复杂正则、位运算或 Tensor 维度变换的边界行为"
+  ]
+}
