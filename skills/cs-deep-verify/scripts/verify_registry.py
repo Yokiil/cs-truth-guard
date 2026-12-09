@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Deterministic academic citation (arXiv / DOI) & package registry (PyPI / npm) verifier.
+"""Deterministic academic citation (arXiv / DOI) & package registry (PyPI / npm) verifier (v0.3.0).
 
-Physically eliminates two high-risk LLM hallucinations without API keys:
-1. Ghost Citations: Fabricated arXiv IDs, wrong author lists, or non-existent DOIs.
-2. Ghost Packages (Slopsquatting): Hallucinated PyPI or npm package names/versions.
+Epistemic & Security Boundaries:
+- `status: "found"` on PyPI/npm proves a package name is registered, NOT that it is
+  trustworthy, actively maintained, or free from slopsquatting/typosquatting.
+  Inspect `trust_signals` (release count, first upload date, source repository URL)
+  before installing unfamiliar packages.
+- `status: "not_found"` on Crossref DOI proves the DOI is absent from Crossref,
+  NOT necessarily that the paper itself does not exist (e.g., OpenReview / arXiv-only
+  works do not always register Crossref DOIs).
 
 Usage:
   python verify_registry.py arxiv 1706.03762
@@ -25,7 +30,7 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-USER_AGENT = "cs-truth-guard/0.2.0 (https://github.com/Yokiil/cs-truth-guard)"
+USER_AGENT = "cs-truth-guard/0.3.0 (https://github.com/Yokiil/cs-truth-guard)"
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
 ARXIV_ID_RE = re.compile(
     r"^(?:arxiv:)?(?P<id>\d{4}\.\d{4,5}|[a-z\-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?$",
@@ -49,7 +54,6 @@ def _parse_arxiv_entries(xml_bytes: bytes) -> list[dict[str, Any]]:
     for entry in root.findall("a:entry", ATOM_NS):
         entry_id = _clean_ws(entry.findtext("a:id", default="", namespaces=ATOM_NS))
         title = _clean_ws(entry.findtext("a:title", default="", namespaces=ATOM_NS))
-        # When id_list has an invalid/malformed ID, arXiv may return an Error entry
         if not entry_id or (title.lower() == "error" and "api/errors" in entry_id):
             continue
         authors = [
@@ -78,9 +82,12 @@ def _parse_arxiv_entries(xml_bytes: bytes) -> list[dict[str, Any]]:
 def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
     raw = query.strip()
     if raw.startswith("http://") or raw.startswith("https://"):
-        # Extract ID from https://arxiv.org/abs/2509.xxxxx or /pdf/2509.xxxxx
-        tail = raw.rstrip("/").rsplit("/", 1)[-1].removesuffix(".pdf")
-        raw = tail
+        if "/abs/" in raw:
+            raw = raw.split("/abs/", 1)[1].rstrip("/")
+        elif "/pdf/" in raw:
+            raw = raw.split("/pdf/", 1)[1].rstrip("/").removesuffix(".pdf")
+        else:
+            raw = raw.rstrip("/").rsplit("/", 1)[-1].removesuffix(".pdf")
 
     m = ARXIV_ID_RE.match(raw)
     try:
@@ -94,7 +101,7 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
                     "mode": "id_lookup",
                     "query": query,
                     "status": "not_found",
-                    "warning": "No paper exists with this arXiv ID. Do NOT cite it.",
+                    "warning": "No paper exists on arXiv with this identifier. Do NOT cite this arXiv ID.",
                 }
             return {
                 "registry": "arxiv",
@@ -104,7 +111,6 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
                 "paper": entries[0],
             }
 
-        # Title / keyword search
         q_exact = urllib.parse.quote(f'ti:"{raw}"')
         url = f"https://export.arxiv.org/api/query?search_query={q_exact}&max_results={max_results}"
         entries = _parse_arxiv_entries(_http_get(url))
@@ -119,6 +125,7 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
                 "mode": "title_search",
                 "query": query,
                 "status": "not_found",
+                "epistemic_note": "No matching preprint found on arXiv; check conference proceedings (OpenReview/ACM/IEEE) before concluding non-existence.",
             }
         return {
             "registry": "arxiv",
@@ -170,11 +177,45 @@ def verify_doi(doi_input: str) -> dict[str, Any]:
                 "registry": "crossref_doi",
                 "query": doi_input,
                 "status": "not_found",
-                "warning": "DOI does not exist in Crossref. Do NOT cite it.",
+                "warning": (
+                    "DOI not found in Crossref (HTTP 404). Do not cite this DOI string directly. "
+                    "Note: some ML conference papers (e.g., OpenReview) or DataCite records do not "
+                    "use Crossref—verify via arXiv/OpenReview/publisher or mark unverified."
+                ),
             }
         return {"registry": "crossref_doi", "query": doi_input, "status": "http_error", "code": exc.code}
     except Exception as exc:
         return {"registry": "crossref_doi", "query": doi_input, "status": "network_error", "error": str(exc)}
+
+
+def _extract_pypi_trust_signals(info: dict[str, Any], releases_map: dict[str, Any]) -> dict[str, Any]:
+    upload_dates: list[str] = []
+    for files in releases_map.values():
+        if isinstance(files, list):
+            for f in files:
+                if isinstance(f, dict):
+                    ts = f.get("upload_time_iso_8601") or f.get("upload_time")
+                    if isinstance(ts, str) and len(ts) >= 10:
+                        upload_dates.append(ts[:10])
+    upload_dates.sort()
+
+    project_urls = info.get("project_urls") or {}
+    all_urls = " ".join(str(v) for v in project_urls.values()) + " " + str(info.get("home_page") or "")
+    has_repo_url = any(host in all_urls.lower() for host in ("github.com/", "gitlab.com/", "bitbucket.org/"))
+    release_count = len(releases_map)
+
+    signals: dict[str, Any] = {
+        "total_published_releases": release_count,
+        "first_release_date": upload_dates[0] if upload_dates else None,
+        "latest_release_date": upload_dates[-1] if upload_dates else None,
+        "has_public_repo_url": has_repo_url,
+    }
+    if release_count <= 1 or not has_repo_url:
+        signals["caution"] = (
+            "Low release history or missing source repository link—verify publisher identity "
+            "and repository authenticity against slopsquatting/typosquatting before installing."
+        )
+    return signals
 
 
 def verify_pypi(package_name: str) -> dict[str, Any]:
@@ -184,18 +225,20 @@ def verify_pypi(package_name: str) -> dict[str, Any]:
         payload = json.loads(_http_get(url))
         info = payload.get("info", {})
         releases_map = payload.get("releases") or {}
+        trust_signals = _extract_pypi_trust_signals(info, releases_map)
         return {
             "registry": "pypi",
             "query": package_name,
             "status": "found",
+            "epistemic_note": "Registry existence confirms package name registration, NOT security or task suitability.",
             "package": {
                 "name": info.get("name", clean),
                 "latest_version": info.get("version"),
                 "requires_python": info.get("requires_python"),
                 "summary": info.get("summary"),
-                "total_published_releases": len(releases_map),
                 "project_urls": info.get("project_urls") or {},
             },
+            "trust_signals": trust_signals,
         }
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -203,7 +246,7 @@ def verify_pypi(package_name: str) -> dict[str, Any]:
                 "registry": "pypi",
                 "query": package_name,
                 "status": "not_found",
-                "warning": "Package does NOT exist on PyPI (potential hallucination / slopsquatting risk).",
+                "warning": "Package does NOT exist on PyPI (hallucinated name / slopsquatting risk).",
             }
         return {"registry": "pypi", "query": package_name, "status": "http_error", "code": exc.code}
     except Exception as exc:
@@ -216,10 +259,20 @@ def verify_npm(package_name: str) -> dict[str, Any]:
     url = f"https://registry.npmjs.org/{encoded}/latest"
     try:
         payload = json.loads(_http_get(url))
+        repo_info = payload.get("repository")
+        repo_url = repo_info.get("url") if isinstance(repo_info, dict) else str(repo_info or "")
+        has_repo = any(h in repo_url.lower() for h in ("github.com", "gitlab.com", "bitbucket.org"))
+        trust_signals: dict[str, Any] = {"has_public_repo_url": has_repo}
+        if not has_repo:
+            trust_signals["caution"] = (
+                "No public source repository linked in npm manifest—verify publisher identity "
+                "against slopsquatting/typosquatting before installing."
+            )
         return {
             "registry": "npm",
             "query": package_name,
             "status": "found",
+            "epistemic_note": "Registry existence confirms package name registration, NOT security or task suitability.",
             "package": {
                 "name": payload.get("name", clean),
                 "latest_version": payload.get("version"),
@@ -227,6 +280,7 @@ def verify_npm(package_name: str) -> dict[str, Any]:
                 "homepage": payload.get("homepage"),
                 "license": payload.get("license"),
             },
+            "trust_signals": trust_signals,
         }
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
@@ -234,7 +288,7 @@ def verify_npm(package_name: str) -> dict[str, Any]:
                 "registry": "npm",
                 "query": package_name,
                 "status": "not_found",
-                "warning": "Package does NOT exist on npm (potential hallucination / slopsquatting risk).",
+                "warning": "Package does NOT exist on npm (hallucinated name / slopsquatting risk).",
             }
         return {"registry": "npm", "query": package_name, "status": "http_error", "code": exc.code}
     except Exception as exc:
@@ -246,7 +300,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(
-        description="Verify academic papers (arXiv/DOI) and packages (PyPI/npm) deterministically."
+        description="Verify academic papers (arXiv/DOI) and packages (PyPI/npm) with trust signals."
     )
     parser.add_argument(
         "registry",

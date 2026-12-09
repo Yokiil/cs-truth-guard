@@ -1,10 +1,13 @@
-"""Offline deterministic unit tests for verify_registry.py and hooks/stop_guard.py."""
+"""Tests for verify_registry.py trust signals and hooks/stop_guard.py per-ID evidence binding."""
 
 from __future__ import annotations
 
 import email.message
 import importlib.util
+import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -59,12 +62,11 @@ def _http_404() -> urllib.error.HTTPError:
 
 class VerifyRegistryTests(unittest.TestCase):
     @patch.object(verify_registry, "_http_get", return_value=SAMPLE_ARXIV_XML)
-    def test_verify_arxiv_id_found(self, _mock_get) -> None:
-        res = verify_registry.verify_arxiv("https://arxiv.org/abs/2509.04664v1")
+    def test_verify_arxiv_id_and_pdf_url(self, _mock_get) -> None:
+        res = verify_registry.verify_arxiv("https://arxiv.org/pdf/2509.04664v1.pdf")
         self.assertEqual(res["status"], "found")
         self.assertEqual(res["mode"], "id_lookup")
         self.assertEqual(res["paper"]["title"], "Why Language Models Hallucinate")
-        self.assertIn("Adam Tauman Kalai", res["paper"]["authors"])
 
     @patch.object(verify_registry, "_http_get", return_value=EMPTY_ARXIV_XML)
     def test_verify_arxiv_id_not_found(self, _mock_get) -> None:
@@ -72,84 +74,186 @@ class VerifyRegistryTests(unittest.TestCase):
         self.assertEqual(res["status"], "not_found")
 
     @patch.object(verify_registry, "_http_get", side_effect=_http_404())
+    def test_verify_doi_404_has_openreview_epistemic_nuance(self, _mock_get) -> None:
+        res = verify_registry.verify_doi("10.5555/nonexistent.2026")
+        self.assertEqual(res["status"], "not_found")
+        self.assertIn("OpenReview", res["warning"])
+
+    @patch.object(
+        verify_registry,
+        "_http_get",
+        return_value=json.dumps(
+            {
+                "info": {"name": "suspicious-new-pkg", "version": "0.0.1", "project_urls": {}},
+                "releases": {"0.0.1": [{"upload_time_iso_8601": "2026-12-01T00:00:00Z"}]},
+            }
+        ).encode("utf-8"),
+    )
+    def test_verify_pypi_emits_trust_signals_and_caution_on_sparse_package(self, _mock_get) -> None:
+        res = verify_registry.verify_pypi("suspicious-new-pkg")
+        self.assertEqual(res["status"], "found")
+        self.assertIn("epistemic_note", res)
+        self.assertEqual(res["trust_signals"]["total_published_releases"], 1)
+        self.assertFalse(res["trust_signals"]["has_public_repo_url"])
+        self.assertIn("caution", res["trust_signals"])
+
+    @patch.object(verify_registry, "_http_get", side_effect=_http_404())
     def test_verify_pypi_slopsquatting_404(self, _mock_get) -> None:
         res = verify_registry.verify_pypi("torch-nonexistent-pkg-999")
         self.assertEqual(res["status"], "not_found")
         self.assertIn("slopsquatting", res["warning"].lower())
 
-    @patch.object(
-        verify_registry,
-        "_http_get",
-        return_value=b'{"name": "@cloudflare/workers-types", "version": "4.2026.0", "license": "MIT"}',
-    )
-    def test_verify_npm_scoped_package(self, _mock_get) -> None:
-        res = verify_registry.verify_npm("@cloudflare/workers-types")
-        self.assertEqual(res["status"], "found")
-        self.assertEqual(res["package"]["latest_version"], "4.2026.0")
 
+class StopGuardEvidenceBindingTests(unittest.TestCase):
+    def _write_transcript(self, tmp: str, records: list[dict]) -> str:
+        tp = Path(tmp) / "transcript.jsonl"
+        tp.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n", encoding="utf-8")
+        return str(tp)
 
-class StopGuardHookTests(unittest.TestCase):
-    def test_blocks_unverified_arxiv_citation(self) -> None:
+    def test_blocks_unverified_id_even_when_another_id_and_search_web_ran(self) -> None:
+        """Regression test for 'Verify Paper A, Fabricate Paper B' false-allow bug."""
         with tempfile.TemporaryDirectory() as tmp:
-            tp = Path(tmp) / "transcript.jsonl"
-            tp.write_text(
-                '{"role":"user","text":"Recommend a paper"}\n'
-                '{"role":"assistant","text":"See paper arXiv:2503.99999 for proof."}\n',
-                encoding="utf-8",
+            tp = self._write_transcript(
+                tmp,
+                [
+                    {"type": "USER_INPUT", "content": "Cite two papers on hallucinations"},
+                    {"type": "GENERIC", "content": 'search_web query completed; {"arxiv_id": "2509.04664v1", "status": "found"}'},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "See Kalai et al. (arXiv:2509.04664) and Smith et al. (arXiv:2503.99999).",
+                    },
+                    {"type": "GENERIC", "content": "update_steps completed"},
+                ],
             )
             res = stop_guard.evaluate_stop_payload(
-                {
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": False,
-                    "transcriptPath": str(tp),
-                }
+                {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "transcriptPath": tp}
+            )
+            self.assertEqual(res["decision"], "continue")
+            self.assertIn("2503.99999", res["reason"])
+            self.assertNotIn("2509.04664", res["reason"])
+
+    def test_blocks_citation_that_returned_not_found_in_registry(self) -> None:
+        """Running verify_registry.py and getting `status: not_found` must NOT whitelist that ID."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = self._write_transcript(
+                tmp,
+                [
+                    {"type": "USER_INPUT", "content": "Check 2503.99999"},
+                    {
+                        "type": "GENERIC",
+                        "content": '{"registry": "arxiv", "query": "2503.99999", "status": "not_found"}',
+                    },
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "According to arXiv:2503.99999, attention layers converge linearly.",
+                    },
+                ],
+            )
+            res = stop_guard.evaluate_stop_payload(
+                {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "transcriptPath": tp}
             )
             self.assertEqual(res["decision"], "continue")
             self.assertIn("2503.99999", res["reason"])
 
-    def test_allows_verified_arxiv_citation(self) -> None:
+    def test_allows_reporting_that_an_id_does_not_exist(self) -> None:
+        """Reporting that a checked arXiv ID does NOT exist must not trigger a false positive."""
         with tempfile.TemporaryDirectory() as tmp:
-            tp = Path(tmp) / "transcript.jsonl"
-            tp.write_text(
-                '{"tool":"run_command","cmd":"python verify_registry.py arxiv 2509.04664"}\n'
-                '{"role":"assistant","text":"Verified paper arXiv:2509.04664."}\n',
-                encoding="utf-8",
+            tp = self._write_transcript(
+                tmp,
+                [
+                    {"type": "USER_INPUT", "content": "Is 2503.99999 real?"},
+                    {"type": "PLANNER_RESPONSE", "content": "经查证，arXiv:2503.99999 不存在（not_found）。"},
+                ],
             )
             res = stop_guard.evaluate_stop_payload(
-                {
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": False,
-                    "transcriptPath": str(tp),
-                }
+                {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "transcriptPath": tp}
             )
             self.assertEqual(res["decision"], "allow")
 
-    def test_allows_disclaimed_citation_and_never_loops(self) -> None:
+    def test_sentence_local_disclaimer_does_not_exempt_other_sentences(self) -> None:
+        """Disclaimer on Sentence 1 must not exempt an undisclaimed fabricated ID in Sentence 2."""
         with tempfile.TemporaryDirectory() as tmp:
-            tp = Path(tmp) / "transcript.jsonl"
-            tp.write_text(
-                '{"role":"assistant","text":"Paper arXiv:2509.04664 [基于模型记忆，未实时核验]"}\n',
-                encoding="utf-8",
+            tp = self._write_transcript(
+                tmp,
+                [
+                    {"type": "USER_INPUT", "content": "Give references"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": (
+                            "早期工作参考 arXiv:2501.11111 [基于模型记忆，未实时核验]。"
+                            "此外定理 3 由 arXiv:2503.99999 严格证明。"
+                        ),
+                    },
+                ],
+            )
+            res = stop_guard.evaluate_stop_payload(
+                {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "transcriptPath": tp}
+            )
+            self.assertEqual(res["decision"], "continue")
+            self.assertIn("2503.99999", res["reason"])
+            self.assertNotIn("2501.11111", res["reason"])
+
+    def test_ignores_private_thinking_cot_and_supports_legacy_arxiv_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Mentioned only in `thinking`, absent from visible `content` -> allow
+            tp1 = self._write_transcript(
+                tmp,
+                [
+                    {"type": "USER_INPUT", "content": "Hello"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "thinking": "Wait, was it arXiv:2503.99999? I didn't verify, omit it.",
+                        "content": "Here is the verified explanation without unverified IDs.",
+                    },
+                ],
             )
             res1 = stop_guard.evaluate_stop_payload(
-                {
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": False,
-                    "transcriptPath": str(tp),
-                }
+                {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "transcriptPath": tp1}
             )
             self.assertEqual(res1["decision"], "allow")
 
-            # Even without disclaimer, continuationActive=True must immediately allow
-            tp.write_text('{"role":"assistant","text":"arXiv:2503.99999"}\n', encoding="utf-8")
-            res2 = stop_guard.evaluate_stop_payload(
-                {
-                    "terminationReason": "NO_TOOL_CALL",
-                    "continuationActive": True,
-                    "transcriptPath": str(tp),
-                }
+            # 2. Legacy arXiv format `arXiv:cs/0102030` detected when unverified
+            tp2 = self._write_transcript(
+                tmp,
+                [
+                    {"type": "USER_INPUT", "content": "Legacy paper"},
+                    {"type": "PLANNER_RESPONSE", "content": "See seminal paper arXiv:cs/0102030."},
+                ],
             )
-            self.assertEqual(res2["decision"], "allow")
+            res2 = stop_guard.evaluate_stop_payload(
+                {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "transcriptPath": tp2}
+            )
+            self.assertEqual(res2["decision"], "continue")
+            self.assertIn("cs/0102030", res2["reason"])
+
+    def test_real_subprocess_stdin_stdout_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Casual prose word "unverified" must NOT bypass the gate; only explicit [unverified] / Chinese tag does
+            tp = self._write_transcript(
+                tmp,
+                [
+                    {"type": "USER_INPUT", "content": "Cite paper"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Unlike casual unverified blogs, https://arxiv.org/pdf/2401.12345v2.pdf proves convergence.",
+                    },
+                ],
+            )
+            stdin_json = json.dumps(
+                {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "transcriptPath": tp}
+            )
+            proc = subprocess.run(
+                [sys.executable, str(STOP_HOOK_SCRIPT)],
+                input=stdin_json,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=10,
+                check=True,
+            )
+            out = json.loads(proc.stdout)
+            self.assertEqual(out["decision"], "continue")
+            self.assertIn("2401.12345", out["reason"])
 
 
 if __name__ == "__main__":

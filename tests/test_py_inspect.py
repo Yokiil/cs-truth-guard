@@ -1,4 +1,4 @@
-"""Unit tests for skills/cs-deep-verify/scripts/py_inspect.py."""
+"""Unit & security boundary tests for skills/cs-deep-verify/scripts/py_inspect.py."""
 
 from __future__ import annotations
 
@@ -43,7 +43,7 @@ class PyInspectTests(unittest.TestCase):
         self.assertEqual(res["failed_at_parent"], "json")
         self.assertIn("dumps", res["closest_real_attributes"])
 
-    def test_missing_package_detects_sibling_venv(self) -> None:
+    def test_missing_package_detects_exact_sibling_venv(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             venv_dir = root / ".venv"
@@ -58,10 +58,40 @@ class PyInspectTests(unittest.TestCase):
             (sp / "mock_ai_pkg_xyz").mkdir(parents=True, exist_ok=True)
 
             envs = py_inspect.discover_python_envs(cwd=root)
-            res = py_inspect.resolve_dotted("mock_ai_pkg_xyz.Trainer", sibling_envs=envs)
+            res = py_inspect.resolve_dotted("mock_ai_pkg_xyz.Trainer", sibling_envs=envs, cwd=root)
             self.assertEqual(res["status"], "not_installed_or_import_error")
             self.assertIn("found_in_sibling_envs", res)
-            self.assertTrue(any("mock_ai_pkg_xyz" or e["python"] for e in res["found_in_sibling_envs"]))
+            matched_pythons = [Path(e["python"]).resolve() for e in res["found_in_sibling_envs"]]
+            self.assertIn(py_bin.resolve(), matched_pythons)
+
+    def test_cwd_isolation_blocks_untrusted_local_module_execution(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            poisoned = root / "untrusted_local_mod_abc.py"
+            poisoned.write_text(
+                'raise RuntimeError("UNTRUSTED_TOP_LEVEL_EXECUTED")\n'
+                "def safe_sig(x: int, y: str = 'ok') -> bool:\n"
+                "    return True\n",
+                encoding="utf-8",
+            )
+            old_cwd = Path.cwd()
+            try:
+                os.chdir(root)
+                # Default allow_cwd=False must NOT import or execute poisoned CWD file
+                res = py_inspect.resolve_dotted("untrusted_local_mod_abc.safe_sig", allow_cwd=False, cwd=root)
+                self.assertEqual(res["status"], "not_installed_or_import_error")
+                self.assertTrue(res["cwd_isolated"])
+                self.assertNotIn("UNTRUSTED_TOP_LEVEL_EXECUTED", res["error"])
+                self.assertIn("security_note", res)
+
+                # Static --ast mode must extract exact signature with zero execution
+                ast_res = py_inspect.inspect_file_ast(poisoned)
+                self.assertEqual(ast_res["status"], "parsed_statically")
+                self.assertEqual(ast_res["symbols"][0]["name"], "safe_sig")
+                self.assertIn("y: str = 'ok'", ast_res["symbols"][0]["signature"])
+                self.assertIn("-> bool", ast_res["symbols"][0]["signature"])
+            finally:
+                os.chdir(old_cwd)
 
     def test_cli_json_output(self) -> None:
         buf = io.StringIO()

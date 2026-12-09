@@ -1,47 +1,50 @@
 # CS & AI Truth Guard (`cs-truth-guard`)
 
-> **Multi-Layer Anti-Hallucination Plugin, Agent Skill & Clean-Context Auditor for Computer Science and AI/LLM Workflows (`v0.2.0`).**  
+[![CI](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml)
+
+> **Verification-Assisted Toolchain for Computer Science and AI/LLM Agent Workflows (`v0.3.0`).**  
 > Compatible with **Google Antigravity** (native plugin), **Claude Code**, **Cursor**, and the open `SKILL.md` standard.
 
-大模型在计算机与 AI 开发中的幻觉并非随机噪声，而是源于**预训练长尾知识有损压缩**、**二元评测惩罚“回答不知道”的博弈激励**、**自回归滚雪球圆谎**、**推理链自我找借口（Rationalization）**，以及**纯按需 Skill 因模型盲目自信而漏触发（幻觉悖论）**。
-
-`cs-truth-guard` 将防幻觉从“道德劝诫式 Prompt”升级为**确定性验证系统**：通过 **常驻极简分级哨兵 + 按需深度求证 Skill + 多环境 Python/注册表确定性验真脚本 + 独立上下文三色审计子智能体 + 可选生命周期硬门禁**，在不拖慢日常基础问答速度的前提下，物理拦截假 API、假 arXiv 论文、幽灵依赖包（Slopsquatting）、日志转述漂移与错误前提迎合。
+`cs-truth-guard` 是一套面向**计算机科学与 AI/大模型开发工作流的核验辅助工具链（Verification-Assisted Toolchain）**。它没有将降低幻觉仅寄托在一段“请谨慎回答”的提示词上，而是将**常驻分级路由规则**、**本机环境/AST 确定性查询工具**、**公开注册表核验（含供应链风险信号）**、**独立上下文复核子智能体**与**逐编号证据关联的 `Stop` 钩子**组合为可测试、可追溯的工程闭环。
 
 ---
 
-## Architecture (`v0.2.0` 多层纵深防御架构)
+## Positioning & Security Boundaries (能力定位与安全边界)
+
+为确保技术预期准确，使用前请了解本工具链的能力边界：
+
+1. **降低特定幻觉风险，而非“绝对消除所有幻觉”**：
+   本地自省脚本与注册表查询本身返回的是确定性数据，但主模型何时主动调用工具、是否严格遵循规则，仍受宿主平台机制与模型指令遵循能力影响。开启 `hooks.json` 硬门禁后，可在回合结束时对**最终回复中的每一条 `arXiv` 编号**做逐一账本匹配核查。
+2. **注册表 `found` ≠ 包安全可信；Crossref `not_found` ≠ 论文不存在**：
+   - 针对 **Slopsquatting（幻觉包名抢注）** 风险，`verify_registry.py` 在查询 PyPI / npm 时不仅返回包是否存在，还会输出 `trust_signals`（历史发版次数、首次发版日期、是否关联公开源码仓库）作为辅助证据，而非直接裁定安全性。
+   - 许多机器学习会议论文（如 OpenReview 上的 ICLR/NeurIPS 论文）未注册 Crossref DOI，因此 Crossref `404` 仅代表该 DOI 字符串无效，需结合 arXiv / OpenReview 进一步核实。
+3. **动态导入隔离与零执行 `--ast` 模式**：
+   `py_inspect.py` 默认将当前工作目录（CWD）移出 `sys.path`，防止在不可信仓库下触发恶意模块被同名导入；检查不可信本地 `.py` 文件请使用纯静态 `--ast <file.py>` 模式（零代码执行）。注意：对 `site-packages` 中已安装第三方库做动态反射时，仍会执行该已安装包的顶层初始化代码（非安全沙箱）。
+4. **安装脚本默认防误删保护**：
+   `install-local.ps1` 与 `install-local.sh` 仅对软链接/目录联接移除指针（绝不递归删除源目录）；若目标位置已存在实目录（无论是非插件异构目录还是可能包含本地手改的 `Copy` 副本），**默认一律拒绝覆盖或删除**，除非显式传入 `-Force` / `--force`。
+
+---
+
+## Architecture (`v0.3.0` 核验闭环架构)
 
 ```mermaid
 flowchart TD
-    Q["用户日常 CS / AI 提问"] --> L1["Layer 1: 常驻轻量哨兵 (rules/AGENTS.md, ~400 Tokens)"]
-    L1 -->|"稳定基础公理 (算法/OS/协议)"| Fast["直接高效作答 (零工具延迟)"]
-    L1 -->|"提问隐含错误技术前提"| Refute["反迎合纠偏 (Anti-Sycophancy): 直接驳斥错误前提"]
-    L1 -->|"正则 / 位运算 / 浮点 / Tensor 维度"| Exec["本机一行命令实跑验证 (禁心算模拟)"]
-    L1 -->|"易变 API / 论文与依赖包 / 复杂排错与对比"| L2["Layer 2: 深度核验 Skill (cs-deep-verify + 反借口矩阵)"]
+    Q["用户日常 CS / AI 提问"] --> L1["Layer 1: 常驻分级哨兵 (rules/AGENTS.md)"]
+    L1 -->|"稳定基础公理 (算法/OS/协议)"| Fast["直接作答 (避免无意义重流程)"]
+    L1 -->|"提问隐含错误技术前提"| Refute["反迎合纠偏: 先驳斥错误前提再给方案"]
+    L1 -->|"正则 / 位运算 / 浮点 / Tensor 维度"| Exec["本机一行命令实跑验证 (替代心算)"]
+    L1 -->|"易变 API / 论文引用 / 依赖包 / 复杂对比"| L2["Layer 2: 深度核验 Skill (cs-deep-verify + 反借口矩阵)"]
 
-    L2 --> S1["1. 多环境本机自省 (py_inspect.py: 当前 Python + Conda/.venv)"]
-    L2 --> S2["2. 官方注册表确定性验真 (verify_registry.py: arXiv / DOI / PyPI / npm)"]
-    S1 -->|"本地未安装且需厂商规范"| S3["3. 一级权威信源检索 (Official Docs / RFC)"]
-    S1 --> Gate["五步完成门禁 + 防转述漂移 + 三级置信度标注"]
+    L2 --> S1["1. 本机自省 (py_inspect.py: CWD 隔离反射 / --ast 纯静态解析 / 跨虚拟环境寻包)"]
+    L2 --> S2["2. 注册表核验 (verify_registry.py: arXiv / DOI / PyPI & npm + 供应链信任信号)"]
+    S1 -->|"本地未安装且需厂商规范"| S3["3. 一级权威文档检索 (Official Docs / RFC)"]
+    S1 --> Gate["完成门禁 + 防转述漂移 + 置信度分级标注"]
     S2 --> Gate
     S3 --> Gate
 
-    Gate -->|"高风险长方案 / 按需交叉审查"| L3["Layer 3: 隔离上下文只读审计员 (agents/truth-auditor.md)"]
-    Gate -->|"可选开启收尾硬门禁 (hooks.json)"| L4["Layer 4: Stop 钩子拦截未核验 arXiv 引用 (hooks/stop_guard.py)"]
+    Gate -->|"长篇方案按需交叉复核"| L3["Layer 3: 隔离上下文只读审计员 (agents/truth-auditor.md)"]
+    Gate -->|"可选开启 Stop 证据账本钩子"| L4["Layer 4: 逐编号匹配 verified_found_ids 与单句级免责校验 (hooks/stop_guard.py)"]
 ```
-
----
-
-## What Makes `cs-truth-guard` Different?
-
-| 能力维度 | 传统纯 Prompt 防幻觉 Skill | `cs-truth-guard` (`v0.2.0`) |
-| :--- | :--- | :--- |
-| **触发机制** | 仅靠单个 `SKILL.md`，模型盲目自信时经常漏触发 | **双层漏斗**：~400 Token 常驻 `AGENTS.md` 哨兵全天候兜底并强制路由 |
-| **Python / AI API 核验** | 依赖网页搜索或模型记忆 | **`py_inspect.py`**：0.2s 本机反射签名、幻觉方法名模糊纠错、自动跨 Conda/`.venv` 寻包 |
-| **学术论文 & 依赖包防伪** | 极易编造假 `arXiv` 编号或不存在的幽灵包 | **`verify_registry.py`**：免 Key 直连 `arXiv`、`Crossref (DOI)`、`PyPI`、`npm` 官方接口物理验真 |
-| **抗推理偷懒（Anti-Rationalization）** | 推理模型常以“我很确定/只改一行”跳过检查 | 内置 **Red Flags 自停词 + CS/AI 专属反借口对照表**（借鉴 `obra/superpowers`） |
-| **事后交叉审计** | 同一上下文内模型难以推翻自己刚编的结论 | **`agents/truth-auditor.md`**：干净隔离上下文只读子智能体，输出 `🟢 CLEAN / 🟡 DRIFT / 🔴 FABRICATED` 审计表 |
-| **硬门禁兜底** | 无运行时强制拦截 | **`hooks/stop_guard.py`**：可选开启的 `Stop` 生命周期钩子（默认关闭零开销，开启后自动拦截未验真的 arXiv 引用） |
 
 ---
 
@@ -49,94 +52,94 @@ flowchart TD
 
 ```text
 cs-truth-guard/
-├── plugin.json                              # Antigravity 原生插件清单 (v0.2.0)
-├── hooks.json                               # 可选 Stop 生命周期硬门禁配置 (默认 enabled: false 零延迟)
-├── assets/
-│   └── logo.svg                             # 插件矢量图标
-├── rules/
-│   └── AGENTS.md                            # [Layer 1] 常驻智能分级哨兵与危险词自停规则
-├── skills/
-│   └── cs-deep-verify/
-│       ├── SKILL.md                         # [Layer 2] 深度求证协议、四大幻觉向量与反借口矩阵
-│       ├── scripts/
-│       │   ├── py_inspect.py                # 多环境 (Conda/.venv) Python/AI 符号自省与幻觉属性纠错器
-│       │   └── verify_registry.py           # arXiv / DOI / PyPI / npm 免鉴权官方注册表验真工具
-│       └── references/
-│           └── ai-cs-sources.md             # AI 顶会/官方文档一级信源白名单与跨平台实测模板
-├── agents/
-│   └── truth-auditor.md                     # [Layer 3] 干净上下文只读三色审计子智能体
-├── hooks/
-│   └── stop_guard.py                        # [Layer 4] Stop 阶段未验真文献引用硬拦截脚本
+├── .github/workflows/ci.yml                 # Windows / Ubuntu / macOS 多版本 Python 持续集成
+├── plugin.json                              # Antigravity 原生插件清单 (v0.3.0)
+├── hooks.json                               # 可选 Stop 证据关联钩子配置 (默认 enabled: false)
+├── assets/logo.svg                          # 插件矢量图标
+├── rules/AGENTS.md                          # [Layer 1] 常驻智能分级哨兵与危险词自停规则
+├── skills/cs-deep-verify/
+│   ├── SKILL.md                             # [Layer 2] 深度求证协议、证据边界与反借口矩阵
+│   ├── scripts/
+│   │   ├── py_inspect.py                    # CWD 隔离 Python 自省、--ast 静态解析与多虚拟环境寻包
+│   │   └── verify_registry.py               # arXiv / DOI / PyPI / npm 核验与供应链信任信号提取
+│   └── references/ai-cs-sources.md          # AI 顶会/官方文档一级信源白名单与跨平台实测模板
+├── agents/truth-auditor.md                  # [Layer 3] 干净上下文只读三色审计子智能体
+├── hooks/stop_guard.py                      # [Layer 4] 结构化 transcript 逐编号证据账本核对钩子
 ├── evals/
-│   └── hallucination_cases.md               # 8 大经典计算机/AI 幻觉对抗回归测试集
+│   ├── cases.json                           # 8 类对抗性幻觉用例与机器可判分正则契约
+│   ├── run_eval.py                          # 离线误报/漏报自检器 & 在线模型/宿主评测报告生成器
+│   └── hallucination_cases.md               # 人工阅读版用例说明与期望通过标准
 ├── scripts/
-│   ├── install-local.ps1                    # Windows 本地软链接挂载 / 卸载 / 硬门禁开关脚本
-│   └── install-local.sh                     # macOS / Linux 本地挂载 / 卸载脚本
+│   ├── install-local.ps1                    # Windows 安全软链接挂载 / 卸载 / 钩子开关脚本
+│   └── install-local.sh                     # macOS / Linux 安全挂载 / 卸载 / 钩子开关脚本
 └── tests/
-    ├── test_py_inspect.py                   # py_inspect 多环境与模糊纠错单元测试
-    └── test_verify_registry_and_hooks.py    # 注册表验真与 Stop 钩子防死循环离线单元测试
+    ├── test_py_inspect.py                   # 多环境定位、CWD 隔离与 AST 零执行单元测试
+    ├── test_verify_registry_and_hooks.py    # 查A编B拦截、not_found 硬引拦截、单句免责与子进程测试
+    └── test_installer_and_evals.py          # 跨平台安装防误删集成测试与评测判分器零误报/零漏报校准
 ```
 
 ---
 
-## Quick Start & Local Tuning Workflow
-
-默认克隆本仓库不会污染你的全局环境。准备测试或日常启用时，可一键建立开发软链接（修改仓库文件后下一轮对话立即生效）：
+## Safe Installation & Local Tuning
 
 ### 1. Google Antigravity
 
 ```powershell
-# 查看当前全局挂载状态与硬门禁开关状态
+# 查看当前全局挂载状态与 Stop 钩子开关
 .\scripts\install-local.ps1 -Action Status
 
-# 建立开发目录软链接（推荐：边改边测即时生效）
+# 建立开发目录软链接（仓库内修改即时在下一轮生效；若目标已存在非软链接实目录将安全拒绝覆盖）
 .\scripts\install-local.ps1 -Action Link
 
-# （可选）开启 / 关闭 Stop 阶段未验真文献引用硬拦截钩子
+# （可选）开启 / 关闭 Stop 阶段逐编号 arXiv 证据账本硬校验钩子
 .\scripts\install-local.ps1 -Action EnableStrictHook
 .\scripts\install-local.ps1 -Action DisableStrictHook
 
-# 随时从全局环境中卸载（仅移除软链接，不删除仓库文件）
+# 安全移除软链接（若目标是实目录副本，需显式加 -Force 才会删除）
 .\scripts\install-local.ps1 -Action Uninstall
 ```
 
 macOS / Linux：
 ```bash
 ./scripts/install-local.sh link
+./scripts/install-local.sh enable-strict-hook
 ./scripts/install-local.sh uninstall
 ```
 
 ### 2. Claude Code / Cursor / `npx skills`
 
 ```bash
-# 通过开放 skills CLI 安装核心核验 Skill
 npx skills add Yokiil/cs-truth-guard --skill cs-deep-verify
 
-# 手动挂载 Skill 与只读审计 Subagent 到 Claude Code
+# 或手动挂载到 Claude Code
 ln -s "$(pwd)/skills/cs-deep-verify" ~/.claude/skills/cs-deep-verify
 ln -s "$(pwd)/agents/truth-auditor.md" ~/.claude/agents/truth-auditor.md
 ```
 
 ---
 
-## Deterministic CLI Utilities
+## CLI Utilities & Reproducible Evaluation
 
 ```bash
-# 1. 盘点当前 Python、已安装 AI 核心库版本，并自动扫描本机 Conda / .venv 兄弟虚拟环境
+# 1. 盘点当前 Python 及本机 Conda / .venv / Poetry / uv / pyenv 兄弟环境
 python skills/cs-deep-verify/scripts/py_inspect.py --env
 
-# 2. 反射真实函数/类签名；若属性名属于模型幻觉，自动模糊匹配推荐最接近的真实符号
+# 2. CWD 隔离模式下反射已安装库签名（若符号不存在自动模糊推荐真实方法名）
 python skills/cs-deep-verify/scripts/py_inspect.py pydantic.BaseModel.model_to_json
 
-# 3. 物理验真 arXiv 论文编号或按标题反查真实编号与作者（秒级拦截虚构论文）
+# 3. 零代码执行静态提取本地（含不可信）Python 文件的函数/类签名
+python skills/cs-deep-verify/scripts/py_inspect.py --ast skills/cs-deep-verify/scripts/verify_registry.py
+
+# 4. 核验 arXiv 论文（支持现代编号、早期 cs/0102030 格式与标题检索）及 PyPI 供应链信任信号
 python skills/cs-deep-verify/scripts/verify_registry.py arxiv 2509.04664 "Why Language Models Hallucinate"
-
-# 4. 物理验真 PyPI / npm 包是否存在（拦截幽灵包名幻觉与 Slopsquatting 风险）
 python skills/cs-deep-verify/scripts/verify_registry.py pypi pydantic langchain-hallucination-guard-pro
-python skills/cs-deep-verify/scripts/verify_registry.py npm @cloudflare/workers-types
 
-# 5. 运行全部离线自动化单元测试
+# 5. 运行全量单元与安全集成测试
 python -m pytest -v
+
+# 6. 运行评测集离线判分校准（输出误报 FP / 漏报 FN）或针对指定模型/宿主生成可复现评测报告
+python evals/run_eval.py --self-test
+python evals/run_eval.py --api-base https://api.openai.com/v1 --model gpt-4.1 --host-name standalone-api --with-sentinel-rule --out evals/report.json
 ```
 
 ---
