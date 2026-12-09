@@ -2,8 +2,9 @@
 """Deterministic Python & AI library introspection utility for cs-deep-verify.
 
 Prevents API/signature hallucinations by inspecting the actual local Python
-environment, package versions, callable signatures, and fuzzy-matching real
-attributes when a remembered symbol does not exist.
+environment, discovering sibling Conda/.venv virtual environments, extracting
+callable signatures, and fuzzy-matching real attributes when a remembered
+symbol does not exist.
 
 Usage:
   python py_inspect.py --env
@@ -18,6 +19,8 @@ import importlib
 import importlib.metadata as metadata
 import inspect
 import json
+import os
+from pathlib import Path
 import sys
 from typing import Any
 
@@ -58,6 +61,137 @@ COMMON_CS_AI_PACKAGES = [
 ]
 
 
+def _resolve_env_python(env_dir: Path) -> Path | None:
+    """Return the Python executable inside a venv/Conda directory if present."""
+    candidates = (
+        [env_dir / "Scripts" / "python.exe", env_dir / "python.exe"]
+        if os.name == "nt"
+        else [env_dir / "bin" / "python", env_dir / "bin" / "python3"]
+    )
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _resolve_site_packages(env_dir: Path) -> list[Path]:
+    """Locate site-packages folders inside an environment directory without spawning Python."""
+    found: list[Path] = []
+    win_sp = env_dir / "Lib" / "site-packages"
+    if win_sp.is_dir():
+        found.append(win_sp)
+    lib_dir = env_dir / "lib"
+    if lib_dir.is_dir():
+        for child in lib_dir.glob("python*/site-packages"):
+            if child.is_dir():
+                found.append(child)
+    return found
+
+
+def discover_python_envs(cwd: Path | None = None) -> list[dict[str, str]]:
+    """Discover workspace virtualenvs (.venv/venv) and local Conda environments."""
+    work_dir = (cwd or Path.cwd()).resolve()
+    seen_exes: set[str] = set()
+    try:
+        seen_exes.add(str(Path(sys.executable).resolve()).lower())
+    except OSError:
+        pass
+
+    discovered: list[dict[str, str]] = []
+
+    def _register(kind: str, name: str, env_path: Path) -> None:
+        py_exe = _resolve_env_python(env_path)
+        if py_exe is None:
+            return
+        try:
+            norm = str(py_exe.resolve()).lower()
+        except OSError:
+            norm = str(py_exe).lower()
+        if norm in seen_exes:
+            return
+        seen_exes.add(norm)
+        discovered.append(
+            {
+                "kind": kind,
+                "name": name,
+                "env_dir": str(env_path),
+                "python": str(py_exe),
+            }
+        )
+
+    # 1. Workspace local virtual environments (walk CWD + up to 2 parents)
+    search_dirs = [work_dir, *list(work_dir.parents)[:2]]
+    for folder in search_dirs:
+        for venv_name in (".venv", "venv", ".conda", "env"):
+            cand = folder / venv_name
+            if cand.is_dir():
+                _register("workspace_venv", f"{folder.name}/{venv_name}", cand)
+
+    # 2. Conda roots inferred from sys.executable, CONDA_PREFIX, ~/.conda/environments.txt, and home roots
+    conda_env_roots: list[Path] = []
+    exe_parent = Path(sys.executable).resolve().parent
+    # e.g. E:\Anaconda3\python.exe -> E:\Anaconda3\envs
+    if (exe_parent / "envs").is_dir():
+        conda_env_roots.append(exe_parent / "envs")
+    # e.g. E:\Anaconda3\envs\myenv\python.exe -> E:\Anaconda3\envs
+    if exe_parent.parent.name.lower() == "envs":
+        conda_env_roots.append(exe_parent.parent)
+    elif exe_parent.parent.parent.name.lower() == "envs":
+        conda_env_roots.append(exe_parent.parent.parent)
+
+    conda_prefix = os.environ.get("CONDA_PREFIX")
+    if conda_prefix:
+        cp = Path(conda_prefix)
+        _register("conda", cp.name, cp)
+        if (cp / "envs").is_dir():
+            conda_env_roots.append(cp / "envs")
+        if cp.parent.name.lower() == "envs":
+            conda_env_roots.append(cp.parent)
+
+    home = Path.home()
+    for folder_name in ("anaconda3", "miniconda3", "miniforge3", "mambaforge"):
+        for base in (home / folder_name / "envs", Path(f"C:/{folder_name}/envs"), Path(f"D:/{folder_name}/envs"), Path(f"E:/{folder_name}/envs")):
+            if base.is_dir():
+                conda_env_roots.append(base)
+
+    for root in conda_env_roots:
+        try:
+            for child in sorted(root.iterdir()):
+                if child.is_dir():
+                    _register("conda", child.name, child)
+        except OSError:
+            continue
+
+    env_txt = home / ".conda" / "environments.txt"
+    if env_txt.is_file():
+        try:
+            for raw_line in env_txt.read_text(encoding="utf-8", errors="ignore").splitlines():
+                p = Path(raw_line.strip())
+                if p.is_dir():
+                    _register("conda", p.name, p)
+        except OSError:
+            pass
+
+    return discovered
+
+
+def find_module_in_other_envs(root_mod: str, envs: list[dict[str, str]]) -> list[dict[str, str]]:
+    """Fast filesystem check (<5ms) to see which sibling envs have `root_mod` installed."""
+    hits: list[dict[str, str]] = []
+    norm_dist = root_mod.lower().replace("-", "_")
+    for env in envs:
+        for sp in _resolve_site_packages(Path(env["env_dir"])):
+            has_mod = (
+                (sp / root_mod).is_dir()
+                or (sp / f"{root_mod}.py").is_file()
+                or any(sp.glob(f"{norm_dist}-*.dist-info"))
+            )
+            if has_mod:
+                hits.append({"name": env["name"], "kind": env["kind"], "python": env["python"]})
+                break
+    return hits
+
+
 def get_pkg_version(root_mod: str) -> str | None:
     candidates = [root_mod, root_mod.replace("_", "-")]
     pkg_map = {
@@ -77,7 +211,7 @@ def get_pkg_version(root_mod: str) -> str | None:
     return None
 
 
-def dump_env() -> dict[str, Any]:
+def dump_env(cwd: Path | None = None) -> dict[str, Any]:
     installed: dict[str, str] = {}
     for pkg in COMMON_CS_AI_PACKAGES:
         try:
@@ -88,10 +222,11 @@ def dump_env() -> dict[str, Any]:
         "python_version": sys.version.split()[0],
         "executable": sys.executable,
         "detected_cs_ai_packages": installed,
+        "sibling_python_environments": discover_python_envs(cwd),
     }
 
 
-def resolve_dotted(target: str) -> dict[str, Any]:
+def resolve_dotted(target: str, sibling_envs: list[dict[str, str]] | None = None) -> dict[str, Any]:
     parts = [p for p in target.strip().split(".") if p]
     if not parts:
         return {"target": target, "status": "error", "error": "Empty symbol"}
@@ -112,12 +247,22 @@ def resolve_dotted(target: str) -> dict[str, Any]:
             last_import_err = exc
 
     if obj is None:
-        return {
+        envs = sibling_envs if sibling_envs is not None else discover_python_envs()
+        alt_envs = find_module_in_other_envs(parts[0], envs)
+        payload: dict[str, Any] = {
             "target": target,
             "status": "not_installed_or_import_error",
             "package_version": root_version,
             "error": f"{type(last_import_err).__name__}: {last_import_err}",
         }
+        if alt_envs:
+            payload["found_in_sibling_envs"] = alt_envs
+            payload["hint"] = (
+                f"Module '{parts[0]}' is not in current Python ({sys.executable}), "
+                f"but IS installed in sibling env '{alt_envs[0]['name']}'. "
+                f"Re-run py_inspect.py using: \"{alt_envs[0]['python']}\""
+            )
+        return payload
 
     # Walk remaining attributes
     traversed = ".".join(parts[:consumed])
@@ -200,15 +345,16 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(description="Inspect local Python symbols deterministically.")
-    parser.add_argument("--env", action="store_true", help="List Python runtime and installed AI/CS package versions.")
+    parser.add_argument("--env", action="store_true", help="List Python runtime, installed packages, and sibling envs.")
     parser.add_argument("targets", nargs="*", help="Dotted Python module/class/function paths to inspect.")
     args = parser.parse_args(argv)
 
+    sibling_envs = discover_python_envs()
     output: dict[str, Any] = {}
     if args.env or not args.targets:
         output["environment"] = dump_env()
     if args.targets:
-        output["inspections"] = [resolve_dotted(t) for t in args.targets]
+        output["inspections"] = [resolve_dotted(t, sibling_envs=sibling_envs) for t in args.targets]
 
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0

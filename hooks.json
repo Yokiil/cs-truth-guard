@@ -1,0 +1,12 @@
+{
+  "citation-and-claim-stop-gate": {
+    "enabled": false,
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python ./hooks/stop_guard.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

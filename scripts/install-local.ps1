@@ -1,29 +1,23 @@
 <#
 .SYNOPSIS
-  Local development helper to link, copy, or remove cs-truth-guard in Antigravity.
-
-.DESCRIPTION
-  - Link (Recommended for tuning): Creates a Windows Directory Junction at
-    ~/.gemini/config/plugins/cs-truth-guard pointing directly to this Git repo,
-    so edits to rules/AGENTS.md or skills/cs-deep-verify/SKILL.md take effect live.
-  - Copy: Copies a standalone snapshot into ~/.gemini/config/plugins/cs-truth-guard.
-  - Uninstall: Removes ~/.gemini/config/plugins/cs-truth-guard safely without
-    deleting any files in this Git repository.
-  - Status: Checks whether cs-truth-guard is currently mounted globally.
+  Local development helper to link, copy, remove, or toggle strict hooks for cs-truth-guard in Antigravity.
 
 .EXAMPLE
   .\scripts\install-local.ps1 -Action Link
+  .\scripts\install-local.ps1 -Action EnableStrictHook
+  .\scripts\install-local.ps1 -Action DisableStrictHook
   .\scripts\install-local.ps1 -Action Uninstall
   .\scripts\install-local.ps1 -Action Status
 #>
 
 param(
-    [ValidateSet("Link", "Copy", "Uninstall", "Status")]
+    [ValidateSet("Link", "Copy", "Uninstall", "Status", "EnableStrictHook", "DisableStrictHook")]
     [string]$Action = "Status"
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$HooksJsonPath = Join-Path $RepoRoot "hooks.json"
 $PluginsDir = Join-Path $HOME ".gemini\config\plugins"
 $TargetDir = Join-Path $PluginsDir "cs-truth-guard"
 
@@ -31,7 +25,6 @@ function Remove-TargetSafely {
     if (Test-Path $TargetDir) {
         $item = Get-Item $TargetDir -Force
         if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-            # Remove junction pointer only, never delete target repo contents
             cmd /c rmdir "$TargetDir" | Out-Null
             Write-Host "[OK] Unlinked junction: $TargetDir" -ForegroundColor Green
         } else {
@@ -43,6 +36,15 @@ function Remove-TargetSafely {
     }
 }
 
+function Set-StrictHookState([bool]$Enable) {
+    $cfg = Get-Content $HooksJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $cfg.'citation-and-claim-stop-gate'.enabled = $Enable
+    $jsonOut = $cfg | ConvertTo-Json -Depth 6
+    [System.IO.File]::WriteAllText($HooksJsonPath, $jsonOut + "`n", (New-Object System.Text.UTF8Encoding($false)))
+    $stateLabel = if ($Enable) { "ENABLED" } else { "DISABLED (zero overhead)" }
+    Write-Host "[OK] Stop lifecycle hard gate is now $stateLabel in $HooksJsonPath" -ForegroundColor Green
+}
+
 switch ($Action) {
     "Status" {
         if (Test-Path $TargetDir) {
@@ -52,6 +54,11 @@ switch ($Action) {
             Write-Host "[ACTIVE] Installed at $TargetDir ($mode)" -ForegroundColor Cyan
         } else {
             Write-Host "[INACTIVE] Not mounted in global Antigravity plugins ($TargetDir)" -ForegroundColor DarkGray
+        }
+        if (Test-Path $HooksJsonPath) {
+            $cfg = Get-Content $HooksJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            $hookOn = [bool]$cfg.'citation-and-claim-stop-gate'.enabled
+            Write-Host "[HOOKS]  citation-and-claim-stop-gate.enabled = $hookOn" -ForegroundColor Gray
         }
     }
     "Link" {
@@ -73,12 +80,18 @@ switch ($Action) {
             Remove-TargetSafely
         }
         New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
-        foreach ($rel in @("plugin.json", "README.md", "assets", "rules", "skills")) {
+        foreach ($rel in @("plugin.json", "README.md", "hooks.json", "assets", "rules", "skills", "agents", "hooks")) {
             Copy-Item -Recurse -Force (Join-Path $RepoRoot $rel) (Join-Path $TargetDir $rel)
         }
         Write-Host "[OK] Copied standalone snapshot to $TargetDir" -ForegroundColor Green
     }
     "Uninstall" {
         Remove-TargetSafely
+    }
+    "EnableStrictHook" {
+        Set-StrictHookState $true
+    }
+    "DisableStrictHook" {
+        Set-StrictHookState $false
     }
 }

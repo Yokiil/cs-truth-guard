@@ -1,13 +1,13 @@
 {
   "name": "cs-truth-guard",
   "displayName": "CS & AI Truth Guard",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "repository": "https://github.com/Yokiil/cs-truth-guard",
-  "description": "Anti-hallucination guardrail plugin & agent skill for Computer Science and AI/LLM workflows: tiered epistemic routing, local Python/CLI introspection, and primary-source grounding.",
+  "description": "Multi-layer anti-hallucination plugin, agent skill & clean-context auditor for CS and AI/LLM workflows: tiered sentinel, multi-env Python/CLI introspection, deterministic arXiv/DOI/PyPI/npm verification, and optional Stop-hook gate.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "严谨核查本机 Python/AI 环境版本，并验证某个函数或类的真实签名",
-    "对比两个大模型推理框架的技术差异，要求所有结论基于一手官方文档或论文",
-    "用本机实跑脚本验证一段复杂正则、位运算或 Tensor 维度变换的边界行为"
+    "严谨核查本机及虚拟环境的 Python/AI 包版本，并反射验证某个 API 的真实签名",
+    "校验一组 arXiv 论文编号与 PyPI 依赖包的真实性，严禁编造文献或幽灵包",
+    "调用 truth-auditor 子智能体对一段技术方案做 CLEAN / DRIFT / FABRICATED 三色防幻觉审计"
   ]
 }

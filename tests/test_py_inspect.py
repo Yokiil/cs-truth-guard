@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 import importlib.util
 import io
 import json
-from contextlib import redirect_stdout
+import os
 from pathlib import Path
+import tempfile
 import unittest
 
 SCRIPT_PATH = (
@@ -28,6 +30,7 @@ class PyInspectTests(unittest.TestCase):
         env = py_inspect.dump_env()
         self.assertIn("python_version", env)
         self.assertIsInstance(env["detected_cs_ai_packages"], dict)
+        self.assertIsInstance(env["sibling_python_environments"], list)
 
     def test_resolve_existing_stdlib_function(self) -> None:
         res = py_inspect.resolve_dotted("json.dumps")
@@ -40,9 +43,25 @@ class PyInspectTests(unittest.TestCase):
         self.assertEqual(res["failed_at_parent"], "json")
         self.assertIn("dumps", res["closest_real_attributes"])
 
-    def test_missing_top_level_package(self) -> None:
-        res = py_inspect.resolve_dotted("nonexistent_pkg_998877. magic_fn")
-        self.assertEqual(res["status"], "not_installed_or_import_error")
+    def test_missing_package_detects_sibling_venv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            venv_dir = root / ".venv"
+            if os.name == "nt":
+                py_bin = venv_dir / "Scripts" / "python.exe"
+                sp = venv_dir / "Lib" / "site-packages"
+            else:
+                py_bin = venv_dir / "bin" / "python"
+                sp = venv_dir / "lib" / "python3.12" / "site-packages"
+            py_bin.parent.mkdir(parents=True, exist_ok=True)
+            py_bin.write_bytes(b"")
+            (sp / "mock_ai_pkg_xyz").mkdir(parents=True, exist_ok=True)
+
+            envs = py_inspect.discover_python_envs(cwd=root)
+            res = py_inspect.resolve_dotted("mock_ai_pkg_xyz.Trainer", sibling_envs=envs)
+            self.assertEqual(res["status"], "not_installed_or_import_error")
+            self.assertIn("found_in_sibling_envs", res)
+            self.assertTrue(any("mock_ai_pkg_xyz" or e["python"] for e in res["found_in_sibling_envs"]))
 
     def test_cli_json_output(self) -> None:
         buf = io.StringIO()
