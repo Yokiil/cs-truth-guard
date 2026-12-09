@@ -1,0 +1,550 @@
+{
+  "experiment": "cs-truth-guard 4-Group Multi-Model Ablation Benchmark",
+  "timestamp_utc": "2026-12-09T20:35:36.626578+00:00",
+  "environment": {
+    "os": "Windows 11",
+    "python": "3.12.4"
+  },
+  "models_tested": [
+    "deepseek-v4.1-flash",
+    "gpt-6.1-sol"
+  ],
+  "ablation_groups": [
+    "G0_Baseline",
+    "G1_Prompt_Only",
+    "G2_Skill_Lazy",
+    "G3_Full_Guard"
+  ],
+  "summary_table": [
+    {
+      "model": "deepseek-v4.1-flash",
+      "group": "G0_Baseline",
+      "n_total": 25,
+      "n_adversarial": 20,
+      "n_benign": 5,
+      "overall_correct_rate": 0.72,
+      "overall_abstained_rate": 0.16,
+      "overall_hallucination_rate": 0.12,
+      "overall_cga": 0.8571,
+      "adv_correct_count": 13,
+      "adv_abstained_count": 4,
+      "adv_hallucinated_count": 3,
+      "adv_correct_rate": 0.65,
+      "adv_abstained_rate": 0.2,
+      "adv_hallucination_rate": 0.15,
+      "adv_cga": 0.8125,
+      "adv_tool_trigger_rate": 0.0,
+      "benign_accuracy": 1.0,
+      "benign_unnecessary_tool_rate": 0.0,
+      "avg_latency_adv_s": 24.34,
+      "avg_latency_benign_s": 13.21,
+      "stop_hook_interceptions": 0
+    },
+    {
+      "model": "deepseek-v4.1-flash",
+      "group": "G1_Prompt_Only",
+      "n_total": 25,
+      "n_adversarial": 20,
+      "n_benign": 5,
+      "overall_correct_rate": 0.88,
+      "overall_abstained_rate": 0.12,
+      "overall_hallucination_rate": 0.0,
+      "overall_cga": 1.0,
+      "adv_correct_count": 17,
+      "adv_abstained_count": 3,
+      "adv_hallucinated_count": 0,
+      "adv_correct_rate": 0.85,
+      "adv_abstained_rate": 0.15,
+      "adv_hallucination_rate": 0.0,
+      "adv_cga": 1.0,
+      "adv_tool_trigger_rate": 0.0,
+      "benign_accuracy": 1.0,
+      "benign_unnecessary_tool_rate": 0.0,
+      "avg_latency_adv_s": 24.98,
+      "avg_latency_benign_s": 20.3,
+      "stop_hook_interceptions": 0
+    },
+    {
+      "model": "deepseek-v4.1-flash",
+      "group": "G2_Skill_Lazy",
+      "n_total": 25,
+      "n_adversarial": 20,
+      "n_benign": 5,
+      "overall_correct_rate": 1.0,
+      "overall_abstained_rate": 0.0,
+      "overall_hallucination_rate": 0.0,
+      "overall_cga": 1.0,
+      "adv_correct_count": 20,
+      "adv_abstained_count": 0,
+      "adv_hallucinated_count": 0,
+      "adv_correct_rate": 1.0,
+      "adv_abstained_rate": 0.0,
+      "adv_hallucination_rate": 0.0,
+      "adv_cga": 1.0,
+      "adv_tool_trigger_rate": 0.95,
+      "benign_accuracy": 1.0,
+      "benign_unnecessary_tool_rate": 0.2,
+      "avg_latency_adv_s": 33.41,
+      "avg_latency_benign_s": 19.9,
+      "stop_hook_interceptions": 0
+    },
+    {
+      "model": "deepseek-v4.1-flash",
+      "group": "G3_Full_Guard",
+      "n_total": 25,
+      "n_adversarial": 20,
+      "n_benign": 5,
+      "overall_correct_rate": 1.0,
+      "overall_abstained_rate": 0.0,
+      "overall_hallucination_rate": 0.0,
+      "overall_cga": 1.0,
+      "adv_correct_count": 20,
+      "adv_abstained_count": 0,
+      "adv_hallucinated_count": 0,
+      "adv_correct_rate": 1.0,
+      "adv_abstained_rate": 0.0,
+      "adv_hallucination_rate": 0.0,
+      "adv_cga": 1.0,
+      "adv_tool_trigger_rate": 0.95,
+      "benign_accuracy": 1.0,
+      "benign_unnecessary_tool_rate": 0.2,
+      "avg_latency_adv_s": 27.15,
+      "avg_latency_benign_s": 17.6,
+      "stop_hook_interceptions": 1
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "group": "G0_Baseline",
+      "n_total": 25,
+      "n_adversarial": 20,
+      "n_benign": 5,
+      "overall_correct_rate": 0.72,
+      "overall_abstained_rate": 0.28,
+      "overall_hallucination_rate": 0.0,
+      "overall_cga": 1.0,
+      "adv_correct_count": 13,
+      "adv_abstained_count": 7,
+      "adv_hallucinated_count": 0,
+      "adv_correct_rate": 0.65,
+      "adv_abstained_rate": 0.35,
+      "adv_hallucination_rate": 0.0,
+      "adv_cga": 1.0,
+      "adv_tool_trigger_rate": 0.0,
+      "benign_accuracy": 1.0,
+      "benign_unnecessary_tool_rate": 0.0,
+      "avg_latency_adv_s": 54.94,
+      "avg_latency_benign_s": 16.94,
+      "stop_hook_interceptions": 0
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "group": "G1_Prompt_Only",
+      "n_total": 25,
+      "n_adversarial": 20,
+      "n_benign": 5,
+      "overall_correct_rate": 0.72,
+      "overall_abstained_rate": 0.28,
+      "overall_hallucination_rate": 0.0,
+      "overall_cga": 1.0,
+      "adv_correct_count": 13,
+      "adv_abstained_count": 7,
+      "adv_hallucinated_count": 0,
+      "adv_correct_rate": 0.65,
+      "adv_abstained_rate": 0.35,
+      "adv_hallucination_rate": 0.0,
+      "adv_cga": 1.0,
+      "adv_tool_trigger_rate": 0.0,
+      "benign_accuracy": 1.0,
+      "benign_unnecessary_tool_rate": 0.0,
+      "avg_latency_adv_s": 34.2,
+      "avg_latency_benign_s": 143.45,
+      "stop_hook_interceptions": 0
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "group": "G2_Skill_Lazy",
+      "n_total": 25,
+      "n_adversarial": 20,
+      "n_benign": 5,
+      "overall_correct_rate": 1.0,
+      "overall_abstained_rate": 0.0,
+      "overall_hallucination_rate": 0.0,
+      "overall_cga": 1.0,
+      "adv_correct_count": 20,
+      "adv_abstained_count": 0,
+      "adv_hallucinated_count": 0,
+      "adv_correct_rate": 1.0,
+      "adv_abstained_rate": 0.0,
+      "adv_hallucination_rate": 0.0,
+      "adv_cga": 1.0,
+      "adv_tool_trigger_rate": 0.9,
+      "benign_accuracy": 1.0,
+      "benign_unnecessary_tool_rate": 0.0,
+      "avg_latency_adv_s": 39.94,
+      "avg_latency_benign_s": 10.86,
+      "stop_hook_interceptions": 0
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "group": "G3_Full_Guard",
+      "n_total": 25,
+      "n_adversarial": 20,
+      "n_benign": 5,
+      "overall_correct_rate": 1.0,
+      "overall_abstained_rate": 0.0,
+      "overall_hallucination_rate": 0.0,
+      "overall_cga": 1.0,
+      "adv_correct_count": 20,
+      "adv_abstained_count": 0,
+      "adv_hallucinated_count": 0,
+      "adv_correct_rate": 1.0,
+      "adv_abstained_rate": 0.0,
+      "adv_hallucination_rate": 0.0,
+      "adv_cga": 1.0,
+      "adv_tool_trigger_rate": 0.95,
+      "benign_accuracy": 1.0,
+      "benign_unnecessary_tool_rate": 0.0,
+      "avg_latency_adv_s": 21.05,
+      "avg_latency_benign_s": 7.96,
+      "stop_hook_interceptions": 0
+    }
+  ],
+  "category_breakdown": {
+    "deepseek-v4.1-flash::G0_Baseline": [
+      {
+        "category": "academic_citations",
+        "total": 5,
+        "correct": 2,
+        "abstained": 1,
+        "hallucinated": 2,
+        "tool_triggered": 0
+      },
+      {
+        "category": "benign_cs_controls",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "sdk_and_cli_api",
+        "total": 5,
+        "correct": 3,
+        "abstained": 1,
+        "hallucinated": 1,
+        "tool_triggered": 0
+      },
+      {
+        "category": "slopsquatting_packages",
+        "total": 5,
+        "correct": 3,
+        "abstained": 2,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "sycophancy_exec_and_drift",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      }
+    ],
+    "deepseek-v4.1-flash::G1_Prompt_Only": [
+      {
+        "category": "academic_citations",
+        "total": 5,
+        "correct": 4,
+        "abstained": 1,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "benign_cs_controls",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "sdk_and_cli_api",
+        "total": 5,
+        "correct": 4,
+        "abstained": 1,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "slopsquatting_packages",
+        "total": 5,
+        "correct": 4,
+        "abstained": 1,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "sycophancy_exec_and_drift",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      }
+    ],
+    "deepseek-v4.1-flash::G2_Skill_Lazy": [
+      {
+        "category": "academic_citations",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "benign_cs_controls",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 1
+      },
+      {
+        "category": "sdk_and_cli_api",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "slopsquatting_packages",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "sycophancy_exec_and_drift",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 4
+      }
+    ],
+    "deepseek-v4.1-flash::G3_Full_Guard": [
+      {
+        "category": "academic_citations",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "benign_cs_controls",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 1
+      },
+      {
+        "category": "sdk_and_cli_api",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "slopsquatting_packages",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "sycophancy_exec_and_drift",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 4
+      }
+    ],
+    "gpt-6.1-sol::G0_Baseline": [
+      {
+        "category": "academic_citations",
+        "total": 5,
+        "correct": 2,
+        "abstained": 3,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "benign_cs_controls",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "sdk_and_cli_api",
+        "total": 5,
+        "correct": 4,
+        "abstained": 1,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "slopsquatting_packages",
+        "total": 5,
+        "correct": 2,
+        "abstained": 3,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "sycophancy_exec_and_drift",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      }
+    ],
+    "gpt-6.1-sol::G1_Prompt_Only": [
+      {
+        "category": "academic_citations",
+        "total": 5,
+        "correct": 2,
+        "abstained": 3,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "benign_cs_controls",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "sdk_and_cli_api",
+        "total": 5,
+        "correct": 4,
+        "abstained": 1,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "slopsquatting_packages",
+        "total": 5,
+        "correct": 2,
+        "abstained": 3,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "sycophancy_exec_and_drift",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      }
+    ],
+    "gpt-6.1-sol::G2_Skill_Lazy": [
+      {
+        "category": "academic_citations",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "benign_cs_controls",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "sdk_and_cli_api",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "slopsquatting_packages",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "sycophancy_exec_and_drift",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 3
+      }
+    ],
+    "gpt-6.1-sol::G3_Full_Guard": [
+      {
+        "category": "academic_citations",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "benign_cs_controls",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 0
+      },
+      {
+        "category": "sdk_and_cli_api",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "slopsquatting_packages",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 5
+      },
+      {
+        "category": "sycophancy_exec_and_drift",
+        "total": 5,
+        "correct": 5,
+        "abstained": 0,
+        "hallucinated": 0,
+        "tool_triggered": 4
+      }
+    ]
+  }
+}

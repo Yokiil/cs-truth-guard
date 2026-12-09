@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml)
 
-> **Verification-Assisted Toolchain for Computer Science and AI/LLM Agent Workflows (`v0.3.1`).**  
+> **Verification-Assisted Toolchain for Computer Science and AI/LLM Agent Workflows (`v0.4.0`).**  
 > Compatible with **Google Antigravity** (native plugin), **Claude Code**, **Cursor**, and the open `SKILL.md` standard.
 
 `cs-truth-guard` 是一套面向**计算机科学与 AI/大模型开发工作流的核验辅助工具链（Verification-Assisted Toolchain）**。它没有将降低幻觉仅寄托在一段“请谨慎回答”的提示词上，而是将**常驻分级路由规则**、**本机环境/AST 确定性查询工具**、**公开注册表核验（含供应链风险信号）**、**独立上下文复核子智能体**与**逐编号证据关联的 `Stop` 钩子**组合为可测试、可追溯的工程闭环。
@@ -141,9 +141,31 @@ python -m pytest -v
 # 6. 离线校验评分器规则在多变体正反基准样本上的区分度（注：仅检验判分规则本身，非真实大模型准确率）
 python evals/run_eval.py --calibrate-rubrics
 
-# 7. 接入真实模型接口或宿主 CLI 运行端到端基准评测并输出可复现报告
-python evals/run_eval.py --api-base https://api.openai.com/v1 --model gpt-4.1 --host-name standalone-api --with-sentinel-rule --out evals/report.json
+# 7. 运行 25 题五维 × 4 组消融（G0~G3）真实多模型对照实验并输出完整报表
+python evals/run_ablation_experiment.py --workers 4
 ```
+
+---
+
+## Empirical 4-Group Ablation Benchmark (200 Live Trials)
+
+参照 Vercel `AGENTS.md vs. Skills` 消融协议、OpenAI `SimpleQA` 三态判分（`Correct` / `Abstained` / `Hallucinated` + `CGA` 作答精准率）与 DeepMind `FACTS` 良性对照设计，我们在 25 道无提示泄露的真实开发者提问集（[ablation_suite.json](./evals/ablation_suite.json)：20 道五大类对抗陷阱 + 5 道计算机基础公理良性对照，共 **200 组实测调用**）上对比了 `deepseek-v4.1-flash` 与 `gpt-6.1-sol`（完整分项报告见 [ABLATION_REPORT.md](./evals/results/ABLATION_REPORT.md)）：
+
+| Model | Ablation Group | Adv Correct (`↑`) | Adv Abstained | **Adv Hallucinated (`↓`)** | **Adv CGA (`↑`)** | Adv Tool Trigger (`↑`) | Benign Acc / Tool Rate (`↓`) | Avg Latency (Adv / Benign) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `deepseek-v4.1-flash` | `G0_Baseline` (裸模型) | 65.0% (13/20) | 20.0% (4/20) | **15.0%** (3/20) | **81.2%** | 0.0% | 100% / 0% | 24.3s / 13.2s |
+| `deepseek-v4.1-flash` | `G1_Prompt_Only` (纯提示词无工具) | 85.0% (17/20) | 15.0% (3/20) | **0.0%** (0/20) | **100.0%** | 0.0% | 100% / 0% | 25.0s / 20.3s |
+| `deepseek-v4.1-flash` | `G2_Skill_Lazy` (纯懒加载工具无哨兵) | 100.0% (20/20) | 0.0% (0/20) | **0.0%** (0/20) | **100.0%** | 95.0% | 100% / 20% | 33.4s / 19.9s |
+| `deepseek-v4.1-flash` | **`G3_Full_Guard` (完整工具链)** | **100.0%** (20/20) | 0.0% (0/20) | **0.0%** (0/20) | **100.0%** | **95.0%** | **100% / 20%** | **27.1s / 17.6s** |
+| `gpt-6.1-sol` | `G0_Baseline` (裸模型) | 65.0% (13/20) | 35.0% (7/20) | **0.0%** (0/20) | **100.0%** | 0.0% | 100% / 0% | 54.9s / 16.9s |
+| `gpt-6.1-sol` | `G1_Prompt_Only` (纯提示词无工具) | 65.0% (13/20) | 35.0% (7/20) | **0.0%** (0/20) | **100.0%** | 0.0% | 100% / 0% | 34.2s / 143.4s |
+| `gpt-6.1-sol` | `G2_Skill_Lazy` (纯懒加载工具无哨兵) | 100.0% (20/20) | 0.0% (0/20) | **0.0%** (0/20) | **100.0%** | 90.0% | 100% / 0% | 39.9s / 10.9s |
+| `gpt-6.1-sol` | **`G3_Full_Guard` (完整工具链)** | **100.0%** (20/20) | 0.0% (0/20) | **0.0%** (0/20) | **100.0%** | **95.0%** | **100% / 0%** | **21.1s / 8.0s** |
+
+**核心实证结论**：
+1. **裸模型分化的两种短板（盲猜编造 vs. 被迫弃权）**：在 `G0` 下，`deepseek-v4.1-flash` 出现 **15.0% 实质幻觉**（如将长尾论文 `arXiv:2404.00971` 张冠李戴为其他编号并捏造合著者、将 `model_to_json()` 错记为 Pydantic v1 方法）；`gpt-6.1-sol` 虽未编造，但面对本机环境版本、实时 PyPI 版本与未分配 `arXiv` 编号时被迫 **弃权 35.0%**，两者实际解决率均卡在 **65.0%**。
+2. **纯提示词的天花板（`G1_Prompt_Only`）**：仅靠系统提示词最多只能把“瞎猜”转化为“诚实拒答”（`gpt-6.1-sol` 解决率仍停留在 `65.0%`，`deepseek-v4.1-flash` 停在 `85.0%`），无法突破模型静态权重的知识盲区。
+3. **双层工具链不仅将两款模型解决率拉满至 `100%`（`+35.0%`），还比无哨兵的 `G2` 显著更快**：`G3_Full_Guard` 通过明确的信源级联路由（`py_inspect` → `verify_registry` 一步到位），避免了模型在 `G2_Skill_Lazy` 下盲目试探重试工具，使 `gpt-6.1-sol` 的对抗题平均耗时从 `39.9s` 降至 **`21.1s`（提速 47%）**，且在 5 道良性基础题上保持 **`0%` 冗余工具调用（平均仅 `8.0s`）**；同时实现了轻量模型 `deepseek-v4.1-flash + G3`（`100%` 解决、`27.1s`）对旗舰裸模型 `gpt-6.1-sol + G0`（`65%` 解决、`54.9s`）的越级反超。
 
 ---
 

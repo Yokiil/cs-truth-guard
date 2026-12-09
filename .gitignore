@@ -22,3 +22,9 @@ Thumbs.db
 # Scratch & local eval outputs
 scratch/
 *.log
+
+# Local secrets & API evaluation configs (NEVER commit)
+.env
+.env.*
+*.local.json
+evals/results/raw/
