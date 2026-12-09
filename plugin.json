@@ -1,7 +1,7 @@
 {
   "name": "cs-truth-guard",
   "displayName": "CS & AI Truth Guard",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "repository": "https://github.com/Yokiil/cs-truth-guard",
   "description": "Verification-assisted toolchain for CS and AI/LLM workflows: tiered sentinel rules, CWD-isolated Python/AST introspection, arXiv/DOI/PyPI/npm registry checks with trust signals, clean-context auditing, and per-ID citation Stop gate.",
   "logo": "assets/logo.svg",

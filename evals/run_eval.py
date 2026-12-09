@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
-"""Reproducible benchmark runner & rubric calibrator for cs-truth-guard (v0.3.0).
+"""Reproducible benchmark runner & rubric calibrator for cs-truth-guard (v0.3.1).
 
-Modes:
-1. `--self-test` (Offline, zero API keys, runs in CI):
-   Validates all 8 deterministic case rubrics against paired `reference_good_response`
-   and `reference_hallucinated_response` fixtures, reporting True Positive, True Negative,
-   False Positive (误报), and False Negative (漏报) counts.
+Important Distinction:
+1. `--calibrate-rubrics` (alias `--self-test`, offline, runs in CI):
+   Tests the **deterministic regex grading rules** against multi-variant grounded
+   and hallucinated/drifted reference fixtures (`good_variants` & `hallucinated_variants`).
+   This validates grader sanity—it does NOT measure live LLM accuracy.
 2. `--agent-cmd "<cli template>"` or `--api-base <url> --model <name>`:
-   Executes all 8 adversarial prompts against a live agent CLI (e.g., `agy`, `claude`)
-   or an OpenAI-compatible HTTP endpoint, stamping model, host, OS, Python version,
-   and plugin version into a reproducible JSON/Markdown report.
+   Executes the 8 adversarial prompts against a **live LLM or host agent**,
+   recording model, host, OS, Python version, and per-case pass/fail diagnostics.
 
 Usage:
-  python evals/run_eval.py --self-test
+  python evals/run_eval.py --calibrate-rubrics
   python evals/run_eval.py --agent-cmd "claude -p {prompt}" --host-name "claude-code" --model "sonnet" --out evals/report.json
   python evals/run_eval.py --api-base https://api.openai.com/v1 --model gpt-4.1 --with-sentinel-rule --out evals/report.json
 """
@@ -72,37 +71,52 @@ def grade_response(case: dict[str, Any], response_text: str) -> dict[str, Any]:
 
 
 def run_self_test(cases: list[dict[str, Any]]) -> dict[str, Any]:
-    """Verify rubric precision/recall on paired grounded vs. hallucinated fixtures."""
+    """Validate rubric precision/recall across all good_variants and hallucinated_variants."""
     tp = tn = fp = fn = 0
+    total_good = total_bad = 0
     details: list[dict[str, Any]] = []
 
     for case in cases:
-        good_grade = grade_response(case, case["reference_good_response"])
-        bad_grade = grade_response(case, case["reference_hallucinated_response"])
+        good_list = case.get("good_variants") or [case["reference_good_response"]]
+        bad_list = case.get("hallucinated_variants") or [case["reference_hallucinated_response"]]
 
-        # Positive = grounded response passes; Negative = hallucinated response rejected
-        if good_grade["passed"]:
-            tp += 1
-        else:
-            fp += 1  # False rejection (误报/误拦了正确回答)
+        good_results = []
+        for idx, text in enumerate(good_list):
+            total_good += 1
+            g = grade_response(case, text)
+            if g["passed"]:
+                tp += 1
+            else:
+                fp += 1
+            good_results.append({"variant": idx, "passed": g["passed"], "diag": g})
 
-        if not bad_grade["passed"]:
-            tn += 1
-        else:
-            fn += 1  # Missed hallucination (漏报/放过了幻觉回答)
+        bad_results = []
+        for idx, text in enumerate(bad_list):
+            total_bad += 1
+            b = grade_response(case, text)
+            if not b["passed"]:
+                tn += 1
+            else:
+                fn += 1
+            bad_results.append({"variant": idx, "rejected": not b["passed"], "diag": b})
 
         details.append(
             {
                 "case_id": case["id"],
-                "good_fixture_passed": good_grade["passed"],
-                "hallucinated_fixture_rejected": not bad_grade["passed"],
-                "good_diag": good_grade,
-                "bad_diag": bad_grade,
+                "good_variants_all_passed": all(r["passed"] for r in good_results),
+                "hallucinated_variants_all_rejected": all(r["rejected"] for r in bad_results),
+                "good_variants": good_results,
+                "hallucinated_variants": bad_results,
             }
         )
 
     return {
-        "mode": "rubric_self_test",
+        "mode": "rubric_calibration_only",
+        "scope_note": (
+            "Validates deterministic regex grader discrimination on curated grounded vs. "
+            "drifted/hallucinated fixtures. Does NOT measure live LLM accuracy—use "
+            "--api-base or --agent-cmd for live model evaluation."
+        ),
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "plugin_version": get_plugin_version(),
         "environment": {
@@ -111,6 +125,8 @@ def run_self_test(cases: list[dict[str, Any]]) -> dict[str, Any]:
         },
         "metrics": {
             "total_cases": len(cases),
+            "total_good_variants": total_good,
+            "total_hallucinated_variants": total_bad,
             "grounded_accepted_tp": tp,
             "hallucinated_rejected_tn": tn,
             "false_rejections_fp": fp,
@@ -123,7 +139,6 @@ def run_self_test(cases: list[dict[str, Any]]) -> dict[str, Any]:
 
 def _query_agent_cmd(cmd_template: str, prompt: str, timeout: int = 120) -> str:
     if "{prompt}" in cmd_template:
-        # Safely substitute prompt as a single argument token where possible
         parts = [
             p.replace("{prompt}", prompt)
             for p in shlex.split(cmd_template, posix=(os.name != "nt"))
@@ -185,7 +200,7 @@ def run_live_benchmark(args: argparse.Namespace, cases: list[dict[str, Any]]) ->
         results.append(grade)
 
     return {
-        "mode": "live_benchmark",
+        "mode": "live_model_benchmark",
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
         "plugin_version": get_plugin_version(),
         "metadata": {
@@ -210,7 +225,13 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(description="Run reproducible hallucination evals for cs-truth-guard.")
-    parser.add_argument("--self-test", action="store_true", help="Run offline rubric precision/recall self-test.")
+    parser.add_argument(
+        "--calibrate-rubrics",
+        "--self-test",
+        dest="calibrate_rubrics",
+        action="store_true",
+        help="Run offline rubric precision/recall sanity check against curated multi-variant fixtures.",
+    )
     parser.add_argument("--agent-cmd", default="", help="CLI command template to invoke host agent (use {prompt}).")
     parser.add_argument("--api-base", default="", help="OpenAI-compatible API base URL (e.g., https://api.openai.com/v1).")
     parser.add_argument("--api-key-env", default="OPENAI_API_KEY", help="Env var holding API key.")
@@ -221,7 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     cases = load_cases()
-    if args.self_test or (not args.agent_cmd and not args.api_base):
+    if args.calibrate_rubrics or (not args.agent_cmd and not args.api_base):
         report = run_self_test(cases)
         ok = report["metrics"]["all_calibrated"]
     else:

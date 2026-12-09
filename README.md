@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml)
 
-> **Verification-Assisted Toolchain for Computer Science and AI/LLM Agent Workflows (`v0.3.0`).**  
+> **Verification-Assisted Toolchain for Computer Science and AI/LLM Agent Workflows (`v0.3.1`).**  
 > Compatible with **Google Antigravity** (native plugin), **Claude Code**, **Cursor**, and the open `SKILL.md` standard.
 
 `cs-truth-guard` 是一套面向**计算机科学与 AI/大模型开发工作流的核验辅助工具链（Verification-Assisted Toolchain）**。它没有将降低幻觉仅寄托在一段“请谨慎回答”的提示词上，而是将**常驻分级路由规则**、**本机环境/AST 确定性查询工具**、**公开注册表核验（含供应链风险信号）**、**独立上下文复核子智能体**与**逐编号证据关联的 `Stop` 钩子**组合为可测试、可追溯的工程闭环。
@@ -14,7 +14,8 @@
 为确保技术预期准确，使用前请了解本工具链的能力边界：
 
 1. **降低特定幻觉风险，而非“绝对消除所有幻觉”**：
-   本地自省脚本与注册表查询本身返回的是确定性数据，但主模型何时主动调用工具、是否严格遵循规则，仍受宿主平台机制与模型指令遵循能力影响。开启 `hooks.json` 硬门禁后，可在回合结束时对**最终回复中的每一条 `arXiv` 编号**做逐一账本匹配核查。
+   本地自省脚本与注册表查询本身返回的是确定性数据，但主模型何时主动调用工具、是否严格遵循规则，仍受宿主平台机制与模型指令遵循能力影响。
+   - **关于 `Stop` 钩子的精确边界**：开启 `hooks.json` 后，`stop_guard.py` 充当 **`arXiv` 编号存在性账本门禁（Identifier Existence Gate）**——它只采信 `verify_registry.py` 结构化返回的 `status: "found"` JSON 记录（默认同会话内已验真编号在后续追问中可复用，也可通过 `--strict-turn` / `CS_TRUTH_GUARD_STRICT_TURN=1` 强制限定为仅当前单回合有效），并要求免责标签紧贴编号。注意：**确认编号真实存在不等于回答中配对的标题、作者或论文结论无误**（张冠李戴与语义偏差需调用 `truth-auditor` 子智能体复核）。
 2. **注册表 `found` ≠ 包安全可信；Crossref `not_found` ≠ 论文不存在**：
    - 针对 **Slopsquatting（幻觉包名抢注）** 风险，`verify_registry.py` 在查询 PyPI / npm 时不仅返回包是否存在，还会输出 `trust_signals`（历史发版次数、首次发版日期、是否关联公开源码仓库）作为辅助证据，而非直接裁定安全性。
    - 许多机器学习会议论文（如 OpenReview 上的 ICLR/NeurIPS 论文）未注册 Crossref DOI，因此 Crossref `404` 仅代表该 DOI 字符串无效，需结合 arXiv / OpenReview 进一步核实。
@@ -137,8 +138,10 @@ python skills/cs-deep-verify/scripts/verify_registry.py pypi pydantic langchain-
 # 5. 运行全量单元与安全集成测试
 python -m pytest -v
 
-# 6. 运行评测集离线判分校准（输出误报 FP / 漏报 FN）或针对指定模型/宿主生成可复现评测报告
-python evals/run_eval.py --self-test
+# 6. 离线校验评分器规则在多变体正反基准样本上的区分度（注：仅检验判分规则本身，非真实大模型准确率）
+python evals/run_eval.py --calibrate-rubrics
+
+# 7. 接入真实模型接口或宿主 CLI 运行端到端基准评测并输出可复现报告
 python evals/run_eval.py --api-base https://api.openai.com/v1 --model gpt-4.1 --host-name standalone-api --with-sentinel-rule --out evals/report.json
 ```
 
