@@ -87,7 +87,7 @@ macOS / Linux：
 
 ```bash
 # 通过 skills CLI 安装
-npx skills add zy8389/cs-truth-guard --skill cs-deep-verify
+npx skills add Yokiil/cs-truth-guard --skill cs-deep-verify
 
 # 或手动软链接到 Claude Code / Cursor
 ln -s "$(pwd)/skills/cs-deep-verify" ~/.claude/skills/cs-deep-verify
