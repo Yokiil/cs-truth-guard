@@ -1,17 +1,10 @@
 <#
 .SYNOPSIS
-  Safe local development installer for cs-truth-guard in Antigravity (v0.3.0).
-
-.DESCRIPTION
-  Safety guarantees:
-  - Unlinking a Junction/Symlink removes only the pointer and never deletes files.
-  - Real directories (either foreign folders or standalone Copy snapshots that may
-    contain local user edits) are NEVER overwritten or deleted unless `-Force` is
-    explicitly supplied. Foreign directories without a matching `plugin.json`
-    (`"name": "cs-truth-guard"`) are flagged explicitly.
+  Safe local development installer for cs-truth-guard in Antigravity (v0.5.0).
 
 .EXAMPLE
   .\scripts\install-local.ps1 -Action Link
+  .\scripts\install-local.ps1 -Action RefreshSnapshot
   .\scripts\install-local.ps1 -Action Copy -Force
   .\scripts\install-local.ps1 -Action EnableStrictHook
   .\scripts\install-local.ps1 -Action Uninstall
@@ -19,7 +12,7 @@
 #>
 
 param(
-    [ValidateSet("Link", "Copy", "Uninstall", "Status", "EnableStrictHook", "DisableStrictHook")]
+    [ValidateSet("Link", "Copy", "Uninstall", "Status", "RefreshSnapshot", "EnableStrictHook", "DisableStrictHook")]
     [string]$Action = "Status",
 
     [switch]$Force,
@@ -30,12 +23,21 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $HooksJsonPath = Join-Path $RepoRoot "hooks.json"
+$SnapshotScript = Join-Path $RepoRoot "skills\cs-deep-verify\scripts\env_snapshot.py"
+$SnapshotFile = Join-Path $RepoRoot ".local_env_snapshot.md"
 
 if ([string]::IsNullOrWhiteSpace($TargetDir)) {
     $PluginsDir = Join-Path $HOME ".gemini\config\plugins"
     $TargetDir = Join-Path $PluginsDir "cs-truth-guard"
 } else {
     $PluginsDir = Split-Path -Parent $TargetDir
+}
+
+function Update-EnvSnapshot([string]$OutFile) {
+    if (Get-Command python -ErrorAction SilentlyContinue) {
+        python $SnapshotScript --out $OutFile | Out-Null
+        Write-Host "[OK] Refreshed local environment fast-path snapshot: $OutFile" -ForegroundColor Green
+    }
 }
 
 function Test-IsReparsePoint([string]$PathToCheck) {
@@ -61,7 +63,6 @@ function Remove-TargetSafely([bool]$AllowForceRealDir) {
     }
 
     if (Test-IsReparsePoint $TargetDir) {
-        # Safe: removes junction/symlink pointer only, never touches target contents
         cmd /c rmdir "$TargetDir" | Out-Null
         if (Test-Path -LiteralPath $TargetDir) {
             throw "Failed to unlink reparse point at $TargetDir"
@@ -115,6 +116,11 @@ switch ($Action) {
             $hookOn = [bool]$cfg.'citation-and-claim-stop-gate'.enabled
             Write-Host "[HOOKS]  citation-and-claim-stop-gate.enabled = $hookOn" -ForegroundColor Gray
         }
+        $snapStatus = if (Test-Path -LiteralPath $SnapshotFile) { "Present ($SnapshotFile)" } else { "Not generated yet (run -Action RefreshSnapshot)" }
+        Write-Host "[SNAP]   Local env snapshot: $snapStatus" -ForegroundColor Gray
+    }
+    "RefreshSnapshot" {
+        Update-EnvSnapshot $SnapshotFile
     }
     "Link" {
         if (Test-Path -LiteralPath $TargetDir) {
@@ -123,6 +129,7 @@ switch ($Action) {
         if (-not (Test-Path -LiteralPath $PluginsDir)) {
             New-Item -ItemType Directory -Path $PluginsDir -Force | Out-Null
         }
+        Update-EnvSnapshot $SnapshotFile
         New-Item -ItemType Junction -Path $TargetDir -Target $RepoRoot | Out-Null
         Write-Host "[OK] Linked live dev junction: $TargetDir -> $RepoRoot" -ForegroundColor Green
     }
@@ -137,6 +144,7 @@ switch ($Action) {
         foreach ($rel in @("plugin.json", "README.md", "hooks.json", "assets", "rules", "skills", "agents", "hooks")) {
             Copy-Item -Recurse -Force (Join-Path $RepoRoot $rel) (Join-Path $TargetDir $rel)
         }
+        Update-EnvSnapshot (Join-Path $TargetDir ".local_env_snapshot.md")
         Write-Host "[OK] Copied standalone snapshot to $TargetDir" -ForegroundColor Green
     }
     "Uninstall" {

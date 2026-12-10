@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml)
 
-> **Verification-Assisted Toolchain for Computer Science and AI/LLM Agent Workflows (`v0.4.0`).**  
+> **Verification-Assisted Toolchain for Computer Science and AI/LLM Agent Workflows (`v0.5.0`).**  
 > Compatible with **Google Antigravity** (native plugin), **Claude Code**, **Cursor**, and the open `SKILL.md` standard.
 
 `cs-truth-guard` 是一套面向**计算机科学与 AI/大模型开发工作流的核验辅助工具链（Verification-Assisted Toolchain）**。它没有将降低幻觉仅寄托在一段“请谨慎回答”的提示词上，而是将**常驻分级路由规则**、**本机环境/AST 确定性查询工具**、**公开注册表核验（含供应链风险信号）**、**独立上下文复核子智能体**与**逐编号证据关联的 `Stop` 钩子**组合为可测试、可追溯的工程闭环。
@@ -61,8 +61,11 @@ cs-truth-guard/
 ├── skills/cs-deep-verify/
 │   ├── SKILL.md                             # [Layer 2] 深度求证协议、证据边界与反借口矩阵
 │   ├── scripts/
+│   │   ├── env_snapshot.py                  # <1KB 本机环境速查快照卡生成器 (消除首轮环境探测等待)
+│   │   ├── verify_snippet.py                # 零执行 Python 代码块语法、导入与属性真实性预检器
+│   │   ├── verify_cli_flags.py              # 非破坏性 CLI / PowerShell 命令参数合法性校验器
 │   │   ├── py_inspect.py                    # CWD 隔离 Python 自省、--ast 静态解析与多虚拟环境寻包
-│   │   └── verify_registry.py               # arXiv / DOI / PyPI / npm 核验与供应链信任信号提取
+│   │   └── verify_registry.py               # arXiv / OpenAlex / DOI / PyPI / npm / GitHub 归档状态 / URL 防死链核验
 │   └── references/ai-cs-sources.md          # AI 顶会/官方文档一级信源白名单与跨平台实测模板
 ├── agents/truth-auditor.md                  # [Layer 3] 干净上下文只读三色审计子智能体
 ├── hooks/stop_guard.py                      # [Layer 4] 结构化 transcript 逐编号证据账本核对钩子
@@ -122,16 +125,25 @@ ln -s "$(pwd)/agents/truth-auditor.md" ~/.claude/agents/truth-auditor.md
 ## CLI Utilities & Reproducible Evaluation
 
 ```bash
-# 1. 盘点当前 Python 及本机 Conda / .venv / Poetry / uv / pyenv 兄弟环境
+# 0. 生成 <1KB 本机环境快照提速卡（挂载 Link/Copy 时会自动刷新到 git-ignored 的 .local_env_snapshot.md）
+python skills/cs-deep-verify/scripts/env_snapshot.py --write
+
+# 1. 贴代码前零执行预检 Python 脚本或 Markdown 草稿（0.2s 抓出语法错误、坏导入与不存在的类属性）
+python skills/cs-deep-verify/scripts/verify_snippet.py --code "from pydantic import BaseModel, validator_v2"
+python skills/cs-deep-verify/scripts/verify_snippet.py --markdown draft_answer.md
+
+# 2. 非破坏性校验 CLI 或 Windows PowerShell 命令的 --flag 参数在当前本机版本中是否真实存在
+python skills/cs-deep-verify/scripts/verify_cli_flags.py "git log --only-merged-prs --format=short"
+
+# 3. 盘点当前 Python 及本机 Conda / .venv / Poetry / uv / pyenv 兄弟环境与反射/AST 签名
 python skills/cs-deep-verify/scripts/py_inspect.py --env
-
-# 2. CWD 隔离模式下反射已安装库签名（若符号不存在自动模糊推荐真实方法名）
 python skills/cs-deep-verify/scripts/py_inspect.py pydantic.BaseModel.model_to_json
-
-# 3. 零代码执行静态提取本地（含不可信）Python 文件的函数/类签名
 python skills/cs-deep-verify/scripts/py_inspect.py --ast skills/cs-deep-verify/scripts/verify_registry.py
 
-# 4. 核验 arXiv 论文（支持现代编号、早期 cs/0102030 格式与标题检索）及 PyPI 供应链信任信号
+# 4. 核验 GitHub 仓库存活/是否已归档停更（Archived）、文档 URL 是否 404（带 SSRF 防护）、OpenAlex 全学科论文及 arXiv/PyPI
+python skills/cs-deep-verify/scripts/verify_registry.py github Yokiil/cs-truth-guard
+python skills/cs-deep-verify/scripts/verify_registry.py url https://docs.pydantic.dev/latest/
+python skills/cs-deep-verify/scripts/verify_registry.py openalex "We Have a Package for You! A Comprehensive Analysis of Package Hallucinations"
 python skills/cs-deep-verify/scripts/verify_registry.py arxiv 2509.04664 "Why Language Models Hallucinate"
 python skills/cs-deep-verify/scripts/verify_registry.py pypi pydantic langchain-hallucination-guard-pro
 

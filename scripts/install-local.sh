@@ -1,7 +1,5 @@
 #!/usr/bin/env bash
-# Safe local development installer for macOS / Linux (v0.3.0)
-# Never runs `rm -rf` on symlinks or unverified directories; refuses to overwrite
-# or delete real directories unless `--force` is explicitly supplied.
+# Safe local development installer for macOS / Linux (v0.5.0)
 set -euo pipefail
 
 ACTION="status"
@@ -10,7 +8,7 @@ TARGET_DIR="${HOME}/.gemini/config/plugins/cs-truth-guard"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    status|link|copy|uninstall|enable-strict-hook|disable-strict-hook)
+    status|link|copy|uninstall|refresh-snapshot|enable-strict-hook|disable-strict-hook)
       ACTION="$1"
       shift
       ;;
@@ -23,7 +21,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     *)
-      echo "Usage: $0 {status|link|copy|uninstall|enable-strict-hook|disable-strict-hook} [--force] [--target DIR]" >&2
+      echo "Usage: $0 {status|link|copy|uninstall|refresh-snapshot|enable-strict-hook|disable-strict-hook} [--force] [--target DIR]" >&2
       exit 1
       ;;
   esac
@@ -31,6 +29,16 @@ done
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOOKS_JSON="${REPO_ROOT}/hooks.json"
+SNAPSHOT_SCRIPT="${REPO_ROOT}/skills/cs-deep-verify/scripts/env_snapshot.py"
+SNAPSHOT_FILE="${REPO_ROOT}/.local_env_snapshot.md"
+
+refresh_snapshot() {
+  local out_path="$1"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 "$SNAPSHOT_SCRIPT" --out "$out_path" >/dev/null
+    echo "[OK] Refreshed local env snapshot: $out_path"
+  fi
+}
 
 is_owned_plugin_copy() {
   local dir="$1"
@@ -39,7 +47,6 @@ is_owned_plugin_copy() {
 
 remove_target_safely() {
   if [[ -L "$TARGET_DIR" ]]; then
-    # Safe: unlink symlink pointer only, never recurse into target
     rm -f "$TARGET_DIR"
     echo "[OK] Unlinked symlink: $TARGET_DIR"
     return 0
@@ -86,9 +93,13 @@ case "$ACTION" in
       echo "[INACTIVE] Not mounted at $TARGET_DIR"
     fi
     ;;
+  refresh-snapshot)
+    refresh_snapshot "$SNAPSHOT_FILE"
+    ;;
   link)
     remove_target_safely
     mkdir -p "$(dirname "$TARGET_DIR")"
+    refresh_snapshot "$SNAPSHOT_FILE"
     ln -s "$REPO_ROOT" "$TARGET_DIR"
     echo "[OK] Linked $TARGET_DIR -> $REPO_ROOT"
     ;;
@@ -98,6 +109,7 @@ case "$ACTION" in
     for item in plugin.json README.md hooks.json assets rules skills agents hooks; do
       cp -R "${REPO_ROOT}/${item}" "${TARGET_DIR}/${item}"
     done
+    refresh_snapshot "${TARGET_DIR}/.local_env_snapshot.md"
     echo "[OK] Copied standalone snapshot to $TARGET_DIR"
     ;;
   uninstall)

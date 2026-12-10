@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
-"""Deterministic academic citation (arXiv / DOI) & package registry (PyPI / npm) verifier (v0.3.0).
+"""Deterministic registry, repository, link & academic verifier for cs-truth-guard (v0.5.0).
 
-Epistemic & Security Boundaries:
-- `status: "found"` on PyPI/npm proves a package name is registered, NOT that it is
-  trustworthy, actively maintained, or free from slopsquatting/typosquatting.
-  Inspect `trust_signals` (release count, first upload date, source repository URL)
-  before installing unfamiliar packages.
-- `status: "not_found"` on Crossref DOI proves the DOI is absent from Crossref,
-  NOT necessarily that the paper itself does not exist (e.g., OpenReview / arXiv-only
-  works do not always register Crossref DOIs).
+Supported registries (all zero-dependency, no API key required):
+- `arxiv`: Verify arXiv IDs (modern & legacy `cs/...`) or search exact paper titles.
+- `openalex`: Verify general CS/engineering conference & journal papers (OSDI, USENIX, ICSE, NeurIPS, IEEE, ACM) not on arXiv.
+- `doi`: Verify Crossref DOIs.
+- `pypi`: Verify Python package registration + supply-chain trust signals (release count, dates, repo link).
+- `npm`: Verify npm package registration + source repo link signal.
+- `github`: Verify GitHub `<owner>/<repo>` existence, `archived` (abandoned) status, and last push staleness (>2 years).
+- `url`: Verify public `http(s)://` documentation URLs against 404/dead links (with SSRF private-IP protection).
 
 Usage:
-  python verify_registry.py arxiv 1706.03762
-  python verify_registry.py arxiv "Why Language Models Hallucinate"
-  python verify_registry.py doi 10.1145/3442188.3445922
+  python verify_registry.py arxiv 2509.04664 "Why Language Models Hallucinate"
+  python verify_registry.py openalex "We Have a Package for You! A Comprehensive Analysis of Package Hallucinations"
+  python verify_registry.py github obra/superpowers https://github.com/Yokiil/cs-truth-guard
+  python verify_registry.py url https://docs.pydantic.dev/latest/
   python verify_registry.py pypi pydantic
   python verify_registry.py npm @cloudflare/workers-types
 """
@@ -21,8 +22,12 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
+import ipaddress
 import json
+import os
 import re
+import socket
 import sys
 from typing import Any
 import urllib.error
@@ -30,16 +35,22 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-USER_AGENT = "cs-truth-guard/0.3.0 (https://github.com/Yokiil/cs-truth-guard)"
+USER_AGENT = "cs-truth-guard/0.5.0 (https://github.com/Yokiil/cs-truth-guard)"
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
 ARXIV_ID_RE = re.compile(
     r"^(?:arxiv:)?(?P<id>\d{4}\.\d{4,5}|[a-z\-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?$",
     re.IGNORECASE,
 )
+GITHUB_REPO_RE = re.compile(
+    r"^(?:https?://github\.com/)?(?P<owner>[A-Za-z0-9_.\-]+)/(?P<repo>[A-Za-z0-9_.\-]+?)(?:\.git)?/?$"
+)
 
 
-def _http_get(url: str, timeout: float = 10.0) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+def _http_get(url: str, timeout: float = 10.0, extra_headers: dict[str, str] | None = None) -> bytes:
+    headers = {"User-Agent": USER_AGENT}
+    if extra_headers:
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return resp.read()
 
@@ -125,7 +136,7 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
                 "mode": "title_search",
                 "query": query,
                 "status": "not_found",
-                "epistemic_note": "No matching preprint found on arXiv; check conference proceedings (OpenReview/ACM/IEEE) before concluding non-existence.",
+                "epistemic_note": "No matching preprint found on arXiv; try `verify_registry.py openalex \"<title>\"` for conference/journal papers.",
             }
         return {
             "registry": "arxiv",
@@ -138,6 +149,52 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
         return {"registry": "arxiv", "query": query, "status": "http_error", "code": exc.code}
     except Exception as exc:
         return {"registry": "arxiv", "query": query, "status": "network_error", "error": str(exc)}
+
+
+def verify_openalex(query: str, max_results: int = 3) -> dict[str, Any]:
+    """Search OpenAlex across 250M+ CS conference & journal papers (covers non-arXiv venues)."""
+    clean = query.strip()
+    url = f"https://api.openalex.org/works?search={urllib.parse.quote(clean)}&per-page={max_results}"
+    try:
+        payload = json.loads(_http_get(url))
+        raw_results = payload.get("results") or []
+        if not raw_results:
+            return {
+                "registry": "openalex",
+                "query": query,
+                "status": "not_found",
+            }
+
+        matches: list[dict[str, Any]] = []
+        for item in raw_results[:max_results]:
+            loc = (item.get("primary_location") or {}).get("source") or {}
+            authors = [
+                a.get("author", {}).get("display_name")
+                for a in (item.get("authorships") or [])
+                if isinstance(a, dict) and (a.get("author") or {}).get("display_name")
+            ]
+            oa = item.get("open_access") or {}
+            matches.append(
+                {
+                    "title": item.get("title") or item.get("display_name") or "",
+                    "year": item.get("publication_year"),
+                    "authors": authors[:10],
+                    "venue": loc.get("display_name") or "",
+                    "doi": item.get("doi") or "",
+                    "oa_url": oa.get("oa_url") or "",
+                    "cited_by_count": item.get("cited_by_count", 0),
+                }
+            )
+        return {
+            "registry": "openalex",
+            "query": query,
+            "status": "found",
+            "matches": matches,
+        }
+    except urllib.error.HTTPError as exc:
+        return {"registry": "openalex", "query": query, "status": "http_error", "code": exc.code}
+    except Exception as exc:
+        return {"registry": "openalex", "query": query, "status": "network_error", "error": str(exc)}
 
 
 def verify_doi(doi_input: str) -> dict[str, Any]:
@@ -180,7 +237,7 @@ def verify_doi(doi_input: str) -> dict[str, Any]:
                 "warning": (
                     "DOI not found in Crossref (HTTP 404). Do not cite this DOI string directly. "
                     "Note: some ML conference papers (e.g., OpenReview) or DataCite records do not "
-                    "use Crossref—verify via arXiv/OpenReview/publisher or mark unverified."
+                    "use Crossref—verify via `openalex` / `arxiv` or mark unverified."
                 ),
             }
         return {"registry": "crossref_doi", "query": doi_input, "status": "http_error", "code": exc.code}
@@ -295,26 +352,208 @@ def verify_npm(package_name: str) -> dict[str, Any]:
         return {"registry": "npm", "query": package_name, "status": "network_error", "error": str(exc)}
 
 
+def verify_github(repo_input: str) -> dict[str, Any]:
+    """Verify GitHub repository existence, archived/disabled status, and maintenance freshness."""
+    m = GITHUB_REPO_RE.match(repo_input.strip())
+    if not m:
+        return {
+            "registry": "github",
+            "query": repo_input,
+            "status": "invalid_format",
+            "error": "Expected '<owner>/<repo>' or 'https://github.com/<owner>/<repo>'.",
+        }
+
+    owner, repo = m.group("owner"), m.group("repo")
+    api_url = f"https://api.github.com/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(repo)}"
+    headers: dict[str, str] = {"Accept": "application/vnd.github+json"}
+    gh_token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if gh_token:
+        headers["Authorization"] = f"Bearer {gh_token}"
+
+    try:
+        data = json.loads(_http_get(api_url, extra_headers=headers))
+        archived = bool(data.get("archived"))
+        disabled = bool(data.get("disabled"))
+        pushed_at = str(data.get("pushed_at") or "")
+        pushed_date = pushed_at[:10] if len(pushed_at) >= 10 else None
+        lic = (data.get("license") or {}).get("spdx_id") if isinstance(data.get("license"), dict) else None
+
+        warnings: list[str] = []
+        if archived:
+            warnings.append(
+                "ARCHIVED: This repository is archived (read-only / unmaintained). Warn the user before recommending it."
+            )
+        if disabled:
+            warnings.append("DISABLED: This repository is marked disabled on GitHub.")
+        if pushed_date:
+            try:
+                dt_push = datetime.fromisoformat(pushed_date).replace(tzinfo=timezone.utc)
+                age_days = (datetime.now(timezone.utc) - dt_push).days
+                if age_days > 730 and not archived:
+                    warnings.append(
+                        f"STALE: No commits pushed in {age_days // 365}+ years (last push: {pushed_date}); verify compatibility with current runtimes."
+                    )
+            except ValueError:
+                pass
+
+        return {
+            "registry": "github",
+            "query": repo_input,
+            "status": "found",
+            "repository": {
+                "full_name": data.get("full_name", f"{owner}/{repo}"),
+                "html_url": data.get("html_url", f"https://github.com/{owner}/{repo}"),
+                "description": data.get("description") or "",
+                "archived": archived,
+                "disabled": disabled,
+                "stargazers_count": data.get("stargazers_count", 0),
+                "default_branch": data.get("default_branch", "main"),
+                "pushed_at": pushed_date,
+                "license": lic,
+            },
+            "maintenance_warnings": warnings,
+        }
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return {
+                "registry": "github",
+                "query": repo_input,
+                "status": "not_found",
+                "warning": "GitHub repository returned 404 (does not exist or is private). Do NOT cite this repository URL.",
+            }
+        return {"registry": "github", "query": repo_input, "status": "http_error", "code": exc.code}
+    except Exception as exc:
+        return {"registry": "github", "query": repo_input, "status": "network_error", "error": str(exc)}
+
+
+FAKE_IP_TUN_NET = ipaddress.ip_network("198.18.0.0/15")
+
+
+def _assert_public_http_url(target_url: str) -> None:
+    """Reject non-http(s) schemes and private/loopback/link-local/metadata IP targets (SSRF guard).
+
+    Allows RFC 2544 `198.18.0.0/15` ONLY when returned by DNS resolution for a non-IP external
+    domain name so developer machines running Clash/Sing-box TUN Fake-IP DNS work seamlessly,
+    while still blocking direct `http://198.18.x.x` IP literals and all RFC1918/loopback/metadata IPs.
+    """
+    parsed = urllib.parse.urlparse(target_url)
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme '{parsed.scheme}'; only public http/https URLs are allowed.")
+    host = parsed.hostname
+    if not host:
+        raise ValueError("Missing hostname in URL.")
+    host_l = host.lower()
+    if host_l in ("localhost", "localhost.localdomain") or host_l.endswith((".local", ".internal", ".lan")):
+        raise ValueError(f"Refusing to probe local/internal hostname '{host}'.")
+
+    is_ip_literal = False
+    try:
+        ipaddress.ip_address(host)
+        is_ip_literal = True
+    except ValueError:
+        is_ip_literal = False
+
+    infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
+    if not infos:
+        raise ValueError(f"Could not resolve hostname: {host}")
+
+    for info in infos:
+        ip_str = info[4][0]
+        ip_obj = ipaddress.ip_address(ip_str)
+        # Allow Fake-IP TUN DNS range (198.18.0.0/15) ONLY for external domain names, never IP literals
+        if not is_ip_literal and "." in host_l and ip_obj in FAKE_IP_TUN_NET:
+            continue
+        if (
+            ip_obj.is_private
+            or ip_obj.is_loopback
+            or ip_obj.is_link_local
+            or ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+        ):
+            raise ValueError(f"Refusing to probe non-public IP address ({ip_str}) for host '{host}'.")
+
+
+class _SafePublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _assert_public_http_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def verify_url(url_input: str, timeout: float = 10.0) -> dict[str, Any]:
+    """Check whether a public documentation/reference URL is alive or a 404 dead link."""
+    clean = url_input.strip()
+    try:
+        _assert_public_http_url(clean)
+    except ValueError as exc:
+        return {"registry": "url", "query": url_input, "status": "blocked_or_invalid", "error": str(exc)}
+
+    opener = urllib.request.build_opener(_SafePublicRedirectHandler)
+    for method in ("HEAD", "GET"):
+        headers = {"User-Agent": USER_AGENT}
+        if method == "GET":
+            headers["Range"] = "bytes=0-2047"
+        req = urllib.request.Request(clean, headers=headers, method=method)
+        try:
+            with opener.open(req, timeout=timeout) as resp:
+                code = getattr(resp, "status", 200)
+                final_url = resp.geturl()
+                _ = resp.read(512) if method == "GET" else b""
+                return {
+                    "registry": "url",
+                    "query": url_input,
+                    "status": "alive" if 200 <= code < 400 else "unexpected_status",
+                    "http_status": code,
+                    "final_url": final_url,
+                }
+        except urllib.error.HTTPError as exc:
+            if method == "HEAD" and exc.code in (403, 405, 501):
+                continue
+            if exc.code in (404, 410):
+                return {
+                    "registry": "url",
+                    "query": url_input,
+                    "status": "dead_link",
+                    "http_status": exc.code,
+                    "warning": f"URL returned HTTP {exc.code} (dead/hallucinated link). Do NOT cite this URL.",
+                }
+            return {
+                "registry": "url",
+                "query": url_input,
+                "status": "http_error",
+                "http_status": exc.code,
+            }
+        except ValueError as exc:
+            return {"registry": "url", "query": url_input, "status": "blocked_redirect", "error": str(exc)}
+        except Exception as exc:
+            return {"registry": "url", "query": url_input, "status": "unreachable", "error": str(exc)}
+
+    return {"registry": "url", "query": url_input, "status": "unreachable"}
+
+
 def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(
-        description="Verify academic papers (arXiv/DOI) and packages (PyPI/npm) with trust signals."
+        description="Verify papers (arXiv/OpenAlex/DOI), packages (PyPI/npm), GitHub repos, and public URLs."
     )
     parser.add_argument(
         "registry",
-        choices=["arxiv", "doi", "pypi", "npm"],
-        help="Target authoritative registry to query.",
+        choices=["arxiv", "openalex", "doi", "pypi", "npm", "github", "url"],
+        help="Target authoritative registry or verifier.",
     )
-    parser.add_argument("queries", nargs="+", help="One or more IDs, titles, or package names to verify.")
+    parser.add_argument("queries", nargs="+", help="One or more IDs, titles, package names, repos, or URLs.")
     args = parser.parse_args(argv)
 
     dispatch = {
         "arxiv": verify_arxiv,
+        "openalex": verify_openalex,
         "doi": verify_doi,
         "pypi": verify_pypi,
         "npm": verify_npm,
+        "github": verify_github,
+        "url": verify_url,
     }[args.registry]
 
     results = [dispatch(q) for q in args.queries]

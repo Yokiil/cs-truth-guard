@@ -1,0 +1,185 @@
+"""Cross-platform unit tests for v0.5.0 practical tools (P0 & P1):
+- verify_snippet.py (syntax, imports, 1-hop attributes, zero execution, markdown blocks)
+- verify_registry.py (github archived/stale/404, openalex, url SSRF blocks)
+- env_snapshot.py (compact snapshot collection & markdown rendering)
+- verify_cli_flags.py (git valid/invalid flags, missing binary handling)
+"""
+
+from __future__ import annotations
+
+import email.message
+import importlib.util
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import unittest
+from unittest.mock import patch
+import urllib.error
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "skills" / "cs-deep-verify" / "scripts"
+
+
+def _load_script(name: str):
+    path = SCRIPTS_DIR / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+verify_snippet = _load_script("verify_snippet")
+verify_registry = _load_script("verify_registry")
+env_snapshot = _load_script("env_snapshot")
+verify_cli_flags = _load_script("verify_cli_flags")
+
+
+def _http_404() -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(
+        url="https://example.test",
+        code=404,
+        msg="Not Found",
+        hdrs=email.message.Message(),
+        fp=None,
+    )
+
+
+class VerifySnippetTests(unittest.TestCase):
+    def test_valid_stdlib_snippet_never_executes_body(self) -> None:
+        code = (
+            "import json\n"
+            "from collections import deque\n"
+            "raise RuntimeError('SNIPPET_BODY_MUST_NEVER_RUN')\n"
+            "d = deque([1, 2])\n"
+            "s = json.dumps(list(d))\n"
+        )
+        res = verify_snippet.verify_python_code(code)
+        self.assertTrue(res["valid"])
+        self.assertEqual(res["issues"], [])
+
+    def test_catches_syntax_error_with_line(self) -> None:
+        res = verify_snippet.verify_python_code("def broken_fn(x:\n    return x\n")
+        self.assertFalse(res["valid"])
+        self.assertEqual(res["status"], "syntax_error")
+        self.assertIsNotNone(res["syntax_error"]["line"])
+
+    def test_catches_bad_import_symbol_and_1hop_attribute_with_suggestions(self) -> None:
+        code = (
+            "from json import dumps, dump_string_hallucinated\n"
+            "import json as j\n"
+            "j.loads_string_fake('{}')\n"
+        )
+        res = verify_snippet.verify_python_code(code)
+        self.assertFalse(res["valid"])
+        kinds = [it["kind"] for it in res["issues"]]
+        self.assertIn("import_symbol_not_found", kinds)
+        self.assertIn("attribute_not_found_on_imported_symbol", kinds)
+        first_suggestions = res["issues"][0]["closest_real_attributes"]
+        self.assertIn("dumps", first_suggestions)
+
+    def test_markdown_fenced_blocks_extraction(self) -> None:
+        md = "Here is code:\n```python\nfrom json import fake_json_fn\n```\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "draft.md"
+            p.write_text(md, encoding="utf-8")
+            rc = verify_snippet.main(["--markdown", str(p)])
+            self.assertEqual(rc, 1)
+
+
+class VerifyRegistryPracticalExtensionsTests(unittest.TestCase):
+    @patch.object(
+        verify_registry,
+        "_http_get",
+        return_value=json.dumps(
+            {
+                "full_name": "old-org/abandoned-lib",
+                "html_url": "https://github.com/old-org/abandoned-lib",
+                "description": "Legacy tool",
+                "archived": True,
+                "disabled": False,
+                "stargazers_count": 420,
+                "default_branch": "master",
+                "pushed_at": "2020-05-01T00:00:00Z",
+                "license": {"spdx_id": "MIT"},
+            }
+        ).encode("utf-8"),
+    )
+    def test_github_detects_archived_repository(self, _mock_get) -> None:
+        res = verify_registry.verify_github("https://github.com/old-org/abandoned-lib")
+        self.assertEqual(res["status"], "found")
+        self.assertTrue(res["repository"]["archived"])
+        self.assertTrue(any("ARCHIVED" in w for w in res["maintenance_warnings"]))
+
+    @patch.object(verify_registry, "_http_get", side_effect=_http_404())
+    def test_github_detects_404_ghost_repo(self, _mock_get) -> None:
+        res = verify_registry.verify_github("ghost-owner/nonexistent-repo-999")
+        self.assertEqual(res["status"], "not_found")
+
+    @patch.object(
+        verify_registry,
+        "_http_get",
+        return_value=json.dumps(
+            {
+                "results": [
+                    {
+                        "title": "We Have a Package for You!",
+                        "publication_year": 2025,
+                        "doi": "https://doi.org/10.5555/usenix.2025",
+                        "cited_by_count": 42,
+                        "primary_location": {"source": {"display_name": "USENIX Security Symposium"}},
+                        "authorships": [{"author": {"display_name": "Joseph Spracklen"}}],
+                        "open_access": {"oa_url": "https://arxiv.org/pdf/2406.10279"},
+                    }
+                ]
+            }
+        ).encode("utf-8"),
+    )
+    def test_openalex_parses_conference_metadata(self, _mock_get) -> None:
+        res = verify_registry.verify_openalex("We Have a Package for You")
+        self.assertEqual(res["status"], "found")
+        self.assertEqual(res["matches"][0]["venue"], "USENIX Security Symposium")
+        self.assertIn("Joseph Spracklen", res["matches"][0]["authors"])
+
+    def test_url_ssrf_guard_blocks_loopback_private_metadata_and_file_schemes(self) -> None:
+        blocked_targets = [
+            "http://localhost:8080/admin",
+            "http://127.0.0.1:5000/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://198.18.0.59/internal",
+            "file:///etc/passwd",
+        ]
+        for url in blocked_targets:
+            res = verify_registry.verify_url(url)
+            self.assertEqual(res["status"], "blocked_or_invalid", msg=f"Failed to block {url}")
+
+
+class EnvSnapshotAndCliFlagsTests(unittest.TestCase):
+    def test_env_snapshot_renders_compact_markdown(self) -> None:
+        snap = env_snapshot.collect_snapshot()
+        md = env_snapshot.render_compact_markdown(snap)
+        self.assertIn("Local Environment Snapshot", md)
+        self.assertIn(snap["default_python"]["version"], md)
+        self.assertLess(len(md.encode("utf-8")), 4096)
+
+    @unittest.skipUnless(shutil.which("git") is not None, "git binary required")
+    def test_verify_cli_flags_accepts_real_git_flags_and_catches_fake_flag(self) -> None:
+        ok_res = verify_cli_flags.verify_command_flags("git status -sb")
+        self.assertTrue(ok_res["valid"])
+        self.assertIn("-sb", ok_res["verified_flags"])
+
+        bad_res = verify_cli_flags.verify_command_flags("git log --only-merged-prs --format=short")
+        self.assertFalse(bad_res["valid"])
+        self.assertIn("--format", bad_res["verified_flags"])
+        unknown_names = [u["flag"] for u in bad_res["unknown_flags"]]
+        self.assertIn("--only-merged-prs", unknown_names)
+
+    def test_verify_cli_flags_handles_missing_binary(self) -> None:
+        res = verify_cli_flags.verify_command_flags("nonexistent_cli_tool_998877 --foo")
+        self.assertFalse(res["valid"])
+        self.assertEqual(res["status"], "binary_not_installed")
+
+
+if __name__ == "__main__":
+    unittest.main()
