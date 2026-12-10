@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
-"""Optional Stop-lifecycle arXiv identifier ledger gate for cs-truth-guard (v0.5.0).
+"""Optional Stop-lifecycle engineering & citation verification gate for cs-truth-guard (v0.6.0).
 
-Scope & Guarantees:
-- Acts as an **arXiv Identifier Existence & Ledger Gate** (verifying that cited
-  arXiv IDs were positively returned by `verify_registry.py` with
-  `tool == "verify_registry"`, `registry == "arxiv"`, and `status == "found"`).
-  Note: Confirming an ID exists does not prove title/author/conclusion semantic
-  alignment—use the `truth-auditor` subagent for full claim-content auditing.
-- Enforces **dual origin authentication**:
-  1. Payload schema check: requires `tool == "verify_registry"`, `registry == "arxiv"`,
-     and `status == "found"` in structured JSON (`json.JSONDecoder.raw_decode`).
-  2. Call-site provenance check: correlates transcript tool-result records against
-     the invoking assistant `tool_calls` (and blocks `read_file` line-numbered dumps
-     or non-verifier shell commands like `echo`/`cat`/`Get-Content`), preventing
-     arbitrary tool outputs or read-only file fixtures from polluting the ledger.
+Scope & Guarantees (Practical CS Project First):
+1. **Python Code Block Pre-Delivery Gate (Zero-Import Pure Static)**:
+   Scans fenced ```python blocks in the assistant's final response (skipping blocks
+   explicitly labeled as anti-patterns/errors) and blocks delivery if a snippet contains:
+   - `SyntaxError`
+   - Hallucinated Python stdlib imports/attributes (`from json import dump_string`)
+   - Hallucinated Python stdlib keyword arguments (`subprocess.run(..., capture=True)`,
+     `lru_cache(..., ttl=60)`, `Path("a").write_text("b", append=True)`).
+   (Never blocks uninstalled third-party `ModuleNotFoundError` so code written for remote servers works cleanly.)
+2. **Workspace Script & Path Grounding Gate (when `cwd` / `workspaceRoot` is supplied)**:
+   Checks `npm/pnpm/yarn/bun run <script>` commands against `package.json["scripts"]` and
+   backticked repo-relative paths inside existing top-level directories against the real workspace tree.
+3. **Dual-Authenticated arXiv Identifier Ledger Gate**:
+   When explicit `arXiv:...` identifiers are cited, verifies both structured JSON payload
+   (`tool == "verify_registry"`, `registry == "arxiv"`, `status == "found"`) and transcript
+   call-site provenance (blocking `read_file` / `echo` spoofing).
 - Defaults to session-scoped ledger reuse so multi-turn follow-ups on an already
   verified paper do not trigger redundant network lookups; pass `--strict-turn`
   (or set `CS_TRUTH_GUARD_STRICT_TURN=1`) to restrict evidence strictly to the
@@ -27,12 +30,43 @@ Scope & Guarantees:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
 import re
 import sys
 from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = REPO_ROOT / "skills" / "cs-deep-verify" / "scripts"
+
+
+def _load_helper_script(mod_name: str, filename: str):
+    path = SCRIPTS_DIR / filename
+    spec = importlib.util.spec_from_file_location(mod_name, path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_verify_snippet = _load_helper_script("verify_snippet", "verify_snippet.py")
+_verify_project = _load_helper_script("verify_project", "verify_project.py")
+
+FENCED_PYTHON_BLOCK_RE = re.compile(
+    r"```(?:python|py)\s*\r?\n(?P<code>.*?)```",
+    re.IGNORECASE | re.DOTALL,
+)
+INTENTIONAL_BAD_SNIPPET_CONTEXT_RE = re.compile(
+    r"(?:错误(?:示例|写法|代码|用法)?|反例|不要(?:写|用|这样)|报错|异常|修改前|问题代码|"
+    r"wrong|incorrect|invalid|broken|anti[- ]pattern|bad\s+example|raises?\s+\w*Error)[^\n`]{0,50}$",
+    re.IGNORECASE,
+)
+INTENTIONAL_BAD_SNIPPET_BODY_RE = re.compile(
+    r"#\s*(?:❌|✗|BAD|WRONG|ERROR|SyntaxError|TypeError|AttributeError|ImportError)\b",
+    re.IGNORECASE,
+)
 
 ARXIV_ID_CORE = r"(?:\d{4}\.\d{4,5}|[a-z\-]+(?:\.[a-z]{2})?/\d{7})"
 ARXIV_STRIP_VERSION_RE = re.compile(rf"^(?:https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/)?(?:arxiv:)?(?P<id>{ARXIV_ID_CORE})(?:v\d+)?(?:\.pdf)?$", re.IGNORECASE)
@@ -332,7 +366,71 @@ def _load_transcript_records(tp: Path) -> list[dict[str, Any]]:
     return records
 
 
-def evaluate_stop_payload(payload: dict[str, Any], strict_turn_only: bool = False) -> dict[str, str]:
+def _check_engineering_code_and_project_claims(
+    assistant_text: str,
+    workspace_root: Path | None,
+) -> list[str]:
+    """Return actionable engineering violation messages for broken Python snippets or invalid project scripts/paths."""
+    problems: list[str] = []
+
+    # 1. Pure-static Python fenced block verification (SyntaxError + stdlib bad symbols/kwargs)
+    stdlib_names = _verify_snippet.STDLIB_NAMES
+    for idx, m in enumerate(FENCED_PYTHON_BLOCK_RE.finditer(assistant_text), 1):
+        code_body = m.group("code")
+        leading_ctx = assistant_text[max(0, m.start() - 90) : m.start()]
+        if INTENTIONAL_BAD_SNIPPET_CONTEXT_RE.search(leading_ctx) or INTENTIONAL_BAD_SNIPPET_BODY_RE.search(code_body):
+            continue
+        res = _verify_snippet.verify_python_code(code_body, pure_static=True, sibling_envs=[])
+        if res["status"] == "syntax_error":
+            se = res["syntax_error"]
+            problems.append(
+                f"Python block #{idx} has SyntaxError on line {se['line']}: {se['message']} (`{se['text']}`)."
+            )
+            continue
+        for it in res.get("issues") or []:
+            kind = it.get("kind")
+            sym = str(it.get("symbol") or "")
+            root_mod = sym.split(".", 1)[0]
+            if root_mod not in stdlib_names:
+                continue
+            if kind == "invalid_call_keyword_argument":
+                sug = ", ".join(it.get("closest_valid_parameters") or [])
+                problems.append(
+                    f"Python block #{idx} passes non-existent keyword `{it.get('unexpected_keyword')}=` to `{sym}` "
+                    f"(valid closest parameters: {sug})."
+                )
+            elif kind in ("import_symbol_not_found", "attribute_not_found_on_imported_symbol"):
+                sug = ", ".join(it.get("closest_real_attributes") or [])
+                problems.append(
+                    f"Python block #{idx} references non-existent symbol `{sym}`"
+                    + (f" (closest real attributes: {sug})." if sug else ".")
+                )
+
+    # 2. Workspace `package.json` scripts & repo-relative paths check (when workspace_root is known)
+    if workspace_root is not None and workspace_root.is_dir():
+        proj_res = _verify_project.verify_project_claims(workspace_root, draft_text=assistant_text)
+        for it in proj_res.get("issues") or []:
+            if it.get("kind") == "project_script_not_found":
+                avail = ", ".join(it.get("closest_valid_scripts") or []) or "(none)"
+                problems.append(
+                    f"Referenced package script `{it.get('script')}` does not exist in `package.json` "
+                    f"(available scripts: {avail})."
+                )
+            elif it.get("kind") == "project_path_not_found":
+                sug = ", ".join(it.get("closest_existing_paths") or [])
+                problems.append(
+                    f"Referenced workspace path `{it.get('path')}` does not exist in `{workspace_root.name}`"
+                    + (f" (closest existing paths: {sug})." if sug else ".")
+                )
+
+    return problems
+
+
+def evaluate_stop_payload(
+    payload: dict[str, Any],
+    strict_turn_only: bool = False,
+    project_root: Path | None = None,
+) -> dict[str, str]:
     if payload.get("continuationActive"):
         return _allow()
 
@@ -369,42 +467,57 @@ def evaluate_stop_payload(payload: dict[str, Any], strict_turn_only: bool = Fals
     if not last_assistant_text:
         return _allow()
 
-    matches = list(ARXIV_CITE_RE.finditer(last_assistant_text))
-    if not matches:
-        return _allow()
+    raw_cwd = payload.get("cwd") or payload.get("workspaceRoot")
+    ws_root = project_root or (Path(str(raw_cwd)) if isinstance(raw_cwd, str) and raw_cwd.strip() else None)
+    eng_problems = _check_engineering_code_and_project_claims(last_assistant_text, ws_root)
 
-    provenance_map = _correlate_tool_provenance(records)
-    start_idx = (last_user_idx + 1) if (strict_turn_only and last_user_idx >= 0) else 0
-    verified_found_ids: set[str] = set()
-    for idx in range(start_idx, len(records)):
-        rec = records[idx]
-        if not _is_assistant_record(rec) and not _is_user_record(rec):
-            verified_found_ids.update(_extract_verified_ids_from_tool_record(rec, provenance_map[idx]))
+    matches = list(ARXIV_CITE_RE.finditer(last_assistant_text))
+    if not matches and not eng_problems:
+        return _allow()
 
     unverified_ids: list[str] = []
-    seen_unverified: set[str] = set()
-    for m in matches:
-        norm_id = normalize_arxiv_id(m.group("id"))
-        if norm_id in verified_found_ids:
-            continue
-        if _is_citation_adjacent_exempt(last_assistant_text, m.start(), m.end()):
-            continue
-        if norm_id not in seen_unverified:
-            seen_unverified.add(norm_id)
-            unverified_ids.append(norm_id)
+    if matches:
+        provenance_map = _correlate_tool_provenance(records)
+        start_idx = (last_user_idx + 1) if (strict_turn_only and last_user_idx >= 0) else 0
+        verified_found_ids: set[str] = set()
+        for idx in range(start_idx, len(records)):
+            rec = records[idx]
+            if not _is_assistant_record(rec) and not _is_user_record(rec):
+                verified_found_ids.update(_extract_verified_ids_from_tool_record(rec, provenance_map[idx]))
 
-    if not unverified_ids:
+        seen_unverified: set[str] = set()
+        for m in matches:
+            norm_id = normalize_arxiv_id(m.group("id"))
+            if norm_id in verified_found_ids:
+                continue
+            if _is_citation_adjacent_exempt(last_assistant_text, m.start(), m.end()):
+                continue
+            if norm_id not in seen_unverified:
+                seen_unverified.add(norm_id)
+                unverified_ids.append(norm_id)
+
+    if not unverified_ids and not eng_problems:
         return _allow()
 
-    ids_str = " ".join(unverified_ids)
-    scope_label = "current turn" if strict_turn_only else "session ledger"
-    return {
-        "decision": "continue",
-        "reason": (
-            f"[cs-truth-guard Stop Gate] Unverified arXiv identifier(s) in final response "
+    reasons: list[str] = []
+    if eng_problems:
+        reasons.append(
+            "Code/Project verification failure(s) in final response: "
+            + " | ".join(eng_problems)
+            + " Fix the snippet/command/path using `verify_snippet.py` or `verify_project.py` before replying."
+        )
+    if unverified_ids:
+        ids_str = " ".join(unverified_ids)
+        scope_label = "current turn" if strict_turn_only else "session ledger"
+        reasons.append(
+            f"Unverified arXiv identifier(s) in final response "
             f"(not found in {scope_label}): {ids_str}. Run `verify_registry.py arxiv {ids_str}` "
             f"and confirm `status: found`, or append an immediately adjacent `[基于模型记忆，未实时核验]` tag."
-        ),
+        )
+
+    return {
+        "decision": "continue",
+        "reason": "[cs-truth-guard Stop Gate] " + " ".join(reasons),
     }
 
 

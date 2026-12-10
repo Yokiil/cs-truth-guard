@@ -1,0 +1,6 @@
+# DeepSeek Harness (DSH) bundle patch layer for cs-truth-guard (v0.6.0).
+# Registers 6 native deterministic verification tools (`truth_*`), the bundled
+# `cs-deep-verify` skill, `/truth` slash command, and Layer-1 sentinel guidance.
+- insert:
+    - id: cs-truth-guard
+      name: cs-truth-guard

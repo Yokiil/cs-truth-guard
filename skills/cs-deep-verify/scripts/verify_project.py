@@ -1,0 +1,587 @@
+#!/usr/bin/env python3
+"""Workspace & project manifest, script, dependency, and file-path verifier (v0.6.0).
+
+Grounds coding agents in the ACTUAL current repository so generated commands, imports,
+and file references match the project's declared tech stack rather than generic defaults:
+1. Auto-detects project manifests across Node/TS (`package.json` + lockfile package manager),
+   Python (`pyproject.toml`, `requirements*.txt`), Go (`go.mod`), Rust (`Cargo.toml`),
+   `Makefile` targets, and `.env.example` template keys (never reads real `.env` secrets).
+2. Validates `npm run` / `pnpm` / `yarn` script names against `package.json["scripts"]`
+   with fuzzy suggestions.
+3. Validates third-party package imports/names against project-declared dependencies
+   (catching silent undeclared dependency introductions).
+4. Validates repo-relative file paths against the real workspace file tree and suggests
+   closest existing files when a path is misremembered.
+
+Usage:
+  python verify_project.py --root .
+  python verify_project.py --root . --check-scripts build:prod test:dsh
+  python verify_project.py --root . --check-paths scripts/setup.ps1 dsh/index.js
+  python verify_project.py --root . --check-deps pytest axios ghost-pkg
+  python verify_project.py --root . --markdown draft_answer.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import difflib
+import json
+from pathlib import Path
+import re
+import sys
+from typing import Any
+
+try:
+    import tomllib  # Python 3.11+
+except ImportError:  # pragma: no cover - Python 3.10 fallback
+    tomllib = None  # type: ignore[assignment]
+
+IGNORED_WALK_DIRS = frozenset(
+    {
+        ".git",
+        "node_modules",
+        ".venv",
+        "venv",
+        "ENV",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        ".next",
+        ".nuxt",
+        "target",
+        ".tox",
+    }
+)
+
+PYTHON_IMPORT_TO_DIST_ALIASES: dict[str, str] = {
+    "pil": "pillow",
+    "cv2": "opencv-python",
+    "sklearn": "scikit-learn",
+    "yaml": "pyyaml",
+    "bs4": "beautifulsoup4",
+    "dotenv": "python-dotenv",
+    "genai": "google-genai",
+    "jwt": "pyjwt",
+    "dateutil": "python-dateutil",
+}
+
+PEP508_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._\-]*)\s*(?:\[[^\]]*\])?\s*(.*)$")
+PKG_RUN_SCRIPT_RE = re.compile(
+    r"\b(?P<pm>npm|pnpm|yarn|bun)\s+run\s+(?P<script>[A-Za-z0-9_:\-\.]+)\b"
+)
+BACKTICK_REL_PATH_RE = re.compile(
+    r"`(?P<path>[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+)`"
+)
+NEW_FILE_CONTEXT_RE = re.compile(
+    r"(?:新建|新增|创建|添加|生成|写入|create|add|new\s+file|write)\s*[^\n`]{0,24}$",
+    re.IGNORECASE,
+)
+NEGATION_CONTEXT_RE = re.compile(
+    r"(?:不存在|没有|无效|不是|不要|切勿|does\s+not\s+exist|no\s+such|invalid|missing)\s*[^\n`]{0,20}$",
+    re.IGNORECASE,
+)
+
+
+def _norm_py_pkg(name: str) -> str:
+    low = name.strip().lower().replace("_", "-").replace(".", "-")
+    low = re.sub(r"-+", "-", low)
+    return PYTHON_IMPORT_TO_DIST_ALIASES.get(low, low)
+
+
+def _parse_pep508_line(raw: str) -> tuple[str, str] | None:
+    line = raw.split("#", 1)[0].strip()
+    if not line or line.startswith(("-", "git+", "http://", "https://", ".")):
+        return None
+    line = line.split(";", 1)[0].strip()
+    m = PEP508_NAME_RE.match(line)
+    if not m:
+        return None
+    return (_norm_py_pkg(m.group(1)), m.group(2).strip() or "*")
+
+
+def _fallback_parse_toml_sections(text: str) -> dict[str, Any]:
+    """Minimal Python 3.10 fallback parser for common `pyproject.toml` and `Cargo.toml` fields."""
+    data: dict[str, Any] = {}
+    current_section = ""
+    in_multiline_list: list[str] | None = None
+    multiline_key = ""
+
+    for raw_line in text.splitlines():
+        line = raw_line.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if in_multiline_list is not None:
+            for m in re.finditer(r"""['"]([^'"]+)['"]""", line):
+                in_multiline_list.append(m.group(1))
+            if "]" in line:
+                sec = data.setdefault(current_section, {})
+                if isinstance(sec, dict):
+                    sec[multiline_key] = list(in_multiline_list)
+                in_multiline_list = None
+            continue
+
+        if line.startswith("[") and line.endswith("]"):
+            current_section = line.strip("[]").strip()
+            data.setdefault(current_section, {})
+            continue
+
+        if "=" in line:
+            k, v = [x.strip() for x in line.split("=", 1)]
+            k = k.strip("\"'")
+            sec = data.setdefault(current_section, {})
+            if not isinstance(sec, dict):
+                continue
+            if v.startswith("[") and not v.endswith("]"):
+                in_multiline_list = [m.group(1) for m in re.finditer(r"""['"]([^'"]+)['"]""", v)]
+                multiline_key = k
+            elif v.startswith("[") and v.endswith("]"):
+                sec[k] = [m.group(1) for m in re.finditer(r"""['"]([^'"]+)['"]""", v)]
+            else:
+                sec[k] = v.strip("\"'")
+    return data
+
+
+def _load_toml_file(path: Path) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8", errors="ignore")
+    if tomllib is not None:
+        try:
+            return tomllib.loads(raw)
+        except Exception:
+            return {}
+    return _fallback_parse_toml_sections(raw)
+
+
+def _detect_node_package_manager(root: Path, pkg_json: dict[str, Any]) -> str:
+    pm_field = str(pkg_json.get("packageManager") or "").strip()
+    if pm_field:
+        return pm_field.split("@", 1)[0]
+    if (root / "pnpm-lock.yaml").is_file():
+        return "pnpm"
+    if (root / "bun.lockb").is_file() or (root / "bun.lock").is_file():
+        return "bun"
+    if (root / "yarn.lock").is_file():
+        return "yarn"
+    return "npm"
+
+
+def _collect_workspace_files(root: Path, max_files: int = 4000) -> list[str]:
+    results: list[str] = []
+    stack = [root]
+    while stack and len(results) < max_files:
+        curr = stack.pop()
+        try:
+            entries = sorted(curr.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if entry.name in IGNORED_WALK_DIRS:
+                continue
+            rel = entry.relative_to(root).as_posix()
+            results.append(rel)
+            if entry.is_dir() and not entry.is_symlink():
+                stack.append(entry)
+            if len(results) >= max_files:
+                break
+    return results
+
+
+def inspect_project_manifest(root: Path) -> dict[str, Any]:
+    """Extract declared dependencies, scripts, package managers, and env template keys."""
+    root = root.resolve()
+    ecosystems: list[str] = []
+    node_info: dict[str, Any] | None = None
+    python_info: dict[str, Any] | None = None
+    go_info: dict[str, Any] | None = None
+    rust_info: dict[str, Any] | None = None
+
+    # 1. Node / TypeScript (`package.json`)
+    pkg_json_path = root / "package.json"
+    if pkg_json_path.is_file():
+        try:
+            pj = json.loads(pkg_json_path.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(pj, dict):
+                ecosystems.append("node")
+                deps = {str(k): str(v) for k, v in (pj.get("dependencies") or {}).items()}
+                dev_deps = {str(k): str(v) for k, v in (pj.get("devDependencies") or {}).items()}
+                peer_deps = {str(k): str(v) for k, v in (pj.get("peerDependencies") or {}).items()}
+                scripts = {str(k): str(v) for k, v in (pj.get("scripts") or {}).items()}
+                node_info = {
+                    "name": pj.get("name") or root.name,
+                    "version": pj.get("version"),
+                    "package_manager": _detect_node_package_manager(root, pj),
+                    "scripts": sorted(scripts.keys()),
+                    "dependencies": deps,
+                    "dev_dependencies": dev_deps,
+                    "peer_dependencies": peer_deps,
+                }
+        except json.JSONDecodeError:
+            pass
+
+    # 2. Python (`pyproject.toml`, `requirements*.txt`)
+    py_manifests: list[str] = []
+    py_deps: dict[str, str] = {}
+    py_scripts: list[str] = []
+
+    pyproject_path = root / "pyproject.toml"
+    if pyproject_path.is_file():
+        py_manifests.append("pyproject.toml")
+        pdata = _load_toml_file(pyproject_path)
+        proj_sec = pdata.get("project") if isinstance(pdata.get("project"), dict) else pdata.get("project", {})
+        if isinstance(proj_sec, dict):
+            for req in proj_sec.get("dependencies") or []:
+                parsed = _parse_pep508_line(str(req))
+                if parsed:
+                    py_deps[parsed[0]] = parsed[1]
+            opt_deps = proj_sec.get("optional-dependencies")
+            if isinstance(opt_deps, dict):
+                for group_reqs in opt_deps.values():
+                    if isinstance(group_reqs, list):
+                        for req in group_reqs:
+                            parsed = _parse_pep508_line(str(req))
+                            if parsed:
+                                py_deps.setdefault(parsed[0], parsed[1])
+            if isinstance(proj_sec.get("scripts"), dict):
+                py_scripts.extend(sorted(str(k) for k in proj_sec["scripts"].keys()))
+
+        # Poetry support (both tomllib nested & fallback flat section key)
+        poetry_deps = (
+            ((pdata.get("tool") or {}).get("poetry") or {}).get("dependencies")
+            if isinstance(pdata.get("tool"), dict)
+            else pdata.get("tool.poetry.dependencies")
+        )
+        if isinstance(poetry_deps, dict):
+            for k, v in poetry_deps.items():
+                if str(k).lower() != "python":
+                    py_deps[_norm_py_pkg(str(k))] = str(v)
+
+    for req_file in sorted(root.glob("requirements*.txt")):
+        if req_file.is_file():
+            py_manifests.append(req_file.name)
+            for line in req_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                parsed = _parse_pep508_line(line)
+                if parsed:
+                    py_deps.setdefault(parsed[0], parsed[1])
+
+    if py_manifests or (root / "pytest.ini").is_file() or any(root.glob("*.py")) or (root / "tests").is_dir():
+        if py_manifests or any(root.rglob("*.py")):
+            ecosystems.append("python")
+            python_info = {
+                "manifests": py_manifests,
+                "dependencies": py_deps,
+                "scripts": py_scripts,
+            }
+
+    # 3. Go (`go.mod`)
+    gomod_path = root / "go.mod"
+    if gomod_path.is_file():
+        ecosystems.append("go")
+        go_deps: dict[str, str] = {}
+        mod_name = ""
+        go_ver = ""
+        in_req_block = False
+        for raw_line in gomod_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw_line.split("//", 1)[0].strip()
+            if not line:
+                continue
+            if line.startswith("module "):
+                mod_name = line.split()[1]
+            elif line.startswith("go ") and len(line.split()) >= 2:
+                go_ver = line.split()[1]
+            elif line.startswith("require ("):
+                in_req_block = True
+            elif in_req_block and line == ")":
+                in_req_block = False
+            elif line.startswith("require "):
+                parts = line[len("require ") :].strip().split()
+                if len(parts) >= 2:
+                    go_deps[parts[0]] = parts[1]
+            elif in_req_block:
+                parts = line.split()
+                if len(parts) >= 2:
+                    go_deps[parts[0]] = parts[1]
+        go_info = {"module": mod_name, "go_version": go_ver, "dependencies": go_deps}
+
+    # 4. Rust (`Cargo.toml`)
+    cargo_path = root / "Cargo.toml"
+    if cargo_path.is_file():
+        ecosystems.append("rust")
+        cdata = _load_toml_file(cargo_path)
+        pkg_sec = cdata.get("package") if isinstance(cdata.get("package"), dict) else {}
+        c_deps: dict[str, str] = {}
+        for dep_sec_name in ("dependencies", "dev-dependencies"):
+            dsec = cdata.get(dep_sec_name)
+            if isinstance(dsec, dict):
+                for k, v in dsec.items():
+                    c_deps[str(k)] = str(v.get("version", "*")) if isinstance(v, dict) else str(v)
+        rust_info = {
+            "name": pkg_sec.get("name") or root.name,
+            "edition": pkg_sec.get("edition"),
+            "dependencies": c_deps,
+        }
+
+    # 5. Makefile targets & `.env.example` keys (NEVER `.env`)
+    make_targets: list[str] = []
+    makefile_path = root / "Makefile"
+    if makefile_path.is_file():
+        for line in makefile_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+            m = re.match(r"^([A-Za-z0-9_.\-]+)\s*:(?!=)", line)
+            if m and not m.group(1).startswith("."):
+                make_targets.append(m.group(1))
+
+    env_template_keys: list[str] = []
+    for env_name in (".env.example", ".env.sample", ".env.template"):
+        ep = root / env_name
+        if ep.is_file():
+            for line in ep.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = line.strip()
+                if not s or s.startswith("#") or "=" not in s:
+                    continue
+                key = s.removeprefix("export ").split("=", 1)[0].strip()
+                if re.fullmatch(r"[A-Z0-9_]+", key) and key not in env_template_keys:
+                    env_template_keys.append(key)
+
+    top_entries = sorted(
+        p.name + ("/" if p.is_dir() else "")
+        for p in root.iterdir()
+        if p.name not in IGNORED_WALK_DIRS
+        and not p.name.startswith((".pytest", ".env", ".local_env"))
+        and not p.name.endswith(".local.json")
+    )
+
+    return {
+        "tool": "verify_project",
+        "project_root": str(root),
+        "ecosystems": ecosystems,
+        "top_level_entries": top_entries[:60],
+        "node": node_info,
+        "python": python_info,
+        "go": go_info,
+        "rust": rust_info,
+        "make_targets": sorted(set(make_targets)),
+        "env_template_keys": env_template_keys,
+    }
+
+
+def verify_project_claims(
+    root: Path,
+    *,
+    check_paths: list[str] | None = None,
+    check_scripts: list[str] | None = None,
+    check_deps: list[str] | None = None,
+    draft_text: str | None = None,
+) -> dict[str, Any]:
+    """ Deterministically verify project paths, scripts, dependencies, or a Markdown draft against `root`."""
+    root = root.resolve()
+    manifest = inspect_project_manifest(root)
+    issues: list[dict[str, Any]] = []
+    warnings: list[dict[str, Any]] = []
+
+    workspace_files: list[str] | None = None
+
+    def _get_files() -> list[str]:
+        nonlocal workspace_files
+        if workspace_files is None:
+            workspace_files = _collect_workspace_files(root)
+        return workspace_files
+
+    def _verify_one_path(rel_str: str, source: str = "explicit") -> dict[str, Any]:
+        clean = rel_str.strip().strip("`'\" ").replace("\\", "/").removeprefix("./")
+        clean_no_anchor = clean.split("#", 1)[0].split(":", 1)[0].rstrip("/")
+        if not clean_no_anchor:
+            return {"path": rel_str, "exists": False}
+        try:
+            candidate = (root / clean_no_anchor).resolve()
+            inside = candidate == root or str(candidate).startswith(str(root) + ("\\" if "\\" in str(root) else "/"))
+        except OSError:
+            inside = False
+            candidate = root / "__invalid__"
+
+        if inside and candidate.exists():
+            return {"path": rel_str, "exists": True, "kind": "dir" if candidate.is_dir() else "file"}
+
+        all_files = _get_files()
+        basename = Path(clean_no_anchor).name.lower()
+        by_basename = [f for f in all_files if Path(f).name.lower() == basename]
+        fuzzy = by_basename[:5] or difflib.get_close_matches(clean_no_anchor, all_files, n=5, cutoff=0.45)
+        issue = {
+            "kind": "project_path_not_found",
+            "source": source,
+            "path": rel_str,
+            "closest_existing_paths": fuzzy,
+        }
+        issues.append(issue)
+        return {"path": rel_str, "exists": False, "closest_existing_paths": fuzzy}
+
+    # 1. Explicit path checks
+    checked_paths = [_verify_one_path(p, "check_paths") for p in (check_paths or [])]
+
+    # 2. Explicit script checks (`package.json` scripts + `Makefile` targets)
+    node_scripts = set((manifest.get("node") or {}).get("scripts") or [])
+    node_pm = (manifest.get("node") or {}).get("package_manager") or "npm"
+    make_targets = set(manifest.get("make_targets") or [])
+    all_known_scripts = sorted(node_scripts | make_targets)
+
+    def _verify_one_script(script_name: str, source: str = "explicit") -> dict[str, Any]:
+        s = script_name.strip()
+        if s in node_scripts:
+            return {"script": s, "exists": True, "runner": f"{node_pm} run {s}"}
+        if s in make_targets:
+            return {"script": s, "exists": True, "runner": f"make {s}"}
+        close = difflib.get_close_matches(s, all_known_scripts, n=5, cutoff=0.35) or all_known_scripts[:8]
+        issues.append(
+            {
+                "kind": "project_script_not_found",
+                "source": source,
+                "script": s,
+                "package_manager": node_pm if manifest.get("node") else None,
+                "available_scripts": all_known_scripts,
+                "closest_valid_scripts": close,
+            }
+        )
+        return {"script": s, "exists": False, "closest_valid_scripts": close}
+
+    checked_scripts = [_verify_one_script(s, "check_scripts") for s in (check_scripts or [])]
+
+    # 3. Explicit dependency checks across all detected project manifests
+    declared_map: dict[str, tuple[str, str]] = {}
+    if manifest.get("node"):
+        for sec_key in ("dependencies", "dev_dependencies", "peer_dependencies"):
+            for k, v in (manifest["node"].get(sec_key) or {}).items():
+                declared_map.setdefault(k.lower(), (f"package.json ({sec_key})", v))
+    if manifest.get("python"):
+        for k, v in (manifest["python"].get("dependencies") or {}).items():
+            declared_map.setdefault(_norm_py_pkg(k), ("python manifest", v))
+    if manifest.get("go"):
+        for k, v in (manifest["go"].get("dependencies") or {}).items():
+            declared_map.setdefault(k.lower(), ("go.mod", v))
+    if manifest.get("rust"):
+        for k, v in (manifest["rust"].get("dependencies") or {}).items():
+            declared_map.setdefault(k.lower().replace("_", "-"), ("Cargo.toml", v))
+
+    has_any_dep_manifest = bool(
+        manifest.get("node")
+        or (manifest.get("python") and manifest["python"].get("manifests"))
+        or manifest.get("go")
+        or manifest.get("rust")
+    )
+
+    checked_deps: list[dict[str, Any]] = []
+    for dep in check_deps or []:
+        raw_dep = dep.strip()
+        if not raw_dep:
+            continue
+        norm_py = _norm_py_pkg(raw_dep)
+        low = raw_dep.lower()
+        hit = declared_map.get(low) or declared_map.get(norm_py)
+        if hit:
+            checked_deps.append(
+                {"dependency": raw_dep, "declared": True, "source": hit[0], "version_spec": hit[1]}
+            )
+        else:
+            entry = {"dependency": raw_dep, "declared": False}
+            checked_deps.append(entry)
+            if has_any_dep_manifest:
+                warnings.append(
+                    {
+                        "kind": "undeclared_project_dependency",
+                        "dependency": raw_dep,
+                        "detail": (
+                            f"'{raw_dep}' is NOT declared in this project's manifests. "
+                            "Check existing declared dependencies before introducing a new library."
+                        ),
+                        "declared_dependencies_sample": sorted(declared_map.keys())[:20],
+                    }
+                )
+
+    # 4. Automatic Markdown / response draft scan for hallucinated `npm/pnpm/yarn run` scripts & repo paths
+    if draft_text:
+        if manifest.get("node"):
+            seen_draft_scripts: set[str] = set()
+            for m in PKG_RUN_SCRIPT_RE.finditer(draft_text):
+                sc = m.group("script")
+                prefix = draft_text[max(0, m.start() - 28) : m.start()]
+                if NEGATION_CONTEXT_RE.search(prefix):
+                    continue
+                if sc not in seen_draft_scripts:
+                    seen_draft_scripts.add(sc)
+                    _verify_one_script(sc, "draft_text")
+
+        existing_top_dirs = {
+            e.rstrip("/")
+            for e in manifest["top_level_entries"]
+            if e.endswith("/")
+        }
+        seen_draft_paths: set[str] = set()
+        for m in BACKTICK_REL_PATH_RE.finditer(draft_text):
+            rel_p = m.group("path")
+            first_seg = rel_p.split("/", 1)[0]
+            if first_seg not in existing_top_dirs:
+                continue
+            prefix = draft_text[max(0, m.start() - 32) : m.start()]
+            if NEW_FILE_CONTEXT_RE.search(prefix) or NEGATION_CONTEXT_RE.search(prefix):
+                continue
+            if rel_p not in seen_draft_paths:
+                seen_draft_paths.add(rel_p)
+                _verify_one_path(rel_p, "draft_text")
+
+    return {
+        "tool": "verify_project",
+        "status": "ok" if not issues else "issues_found",
+        "valid": len(issues) == 0,
+        "manifest": manifest,
+        "checked_paths": checked_paths,
+        "checked_scripts": checked_scripts,
+        "checked_dependencies": checked_deps,
+        "issues": issues,
+        "warnings": warnings,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
+
+    parser = argparse.ArgumentParser(
+        description="Inspect workspace manifests and verify project paths, scripts, and dependencies."
+    )
+    parser.add_argument("--root", default=".", help="Workspace root directory (default: current directory).")
+    parser.add_argument("--summary-only", action="store_true", help="Print only project manifest & tech-stack summary.")
+    parser.add_argument("--check-paths", nargs="*", default=[], help="Verify repo-relative file/directory paths exist.")
+    parser.add_argument("--check-scripts", nargs="*", default=[], help="Verify package.json / Makefile script names exist.")
+    parser.add_argument("--check-deps", nargs="*", default=[], help="Check if packages are declared in project manifests.")
+    parser.add_argument("--markdown", default="", help="Scan a Markdown draft for non-existent project scripts & paths.")
+    args = parser.parse_args(argv)
+
+    root = Path(args.root).resolve()
+    if not root.is_dir():
+        print(json.dumps({"tool": "verify_project", "status": "error", "error": f"Root directory not found: {args.root}"}))
+        return 1
+
+    if args.summary_only and not (args.check_paths or args.check_scripts or args.check_deps or args.markdown):
+        print(json.dumps(inspect_project_manifest(root), ensure_ascii=False, indent=2))
+        return 0
+
+    draft_text: str | None = None
+    if args.markdown:
+        mp = Path(args.markdown)
+        if not mp.is_file():
+            print(json.dumps({"tool": "verify_project", "status": "error", "error": f"Markdown file not found: {args.markdown}"}))
+            return 1
+        draft_text = mp.read_text(encoding="utf-8", errors="ignore")
+
+    report = verify_project_claims(
+        root,
+        check_paths=args.check_paths,
+        check_scripts=args.check_scripts,
+        check_deps=args.check_deps,
+        draft_text=draft_text,
+    )
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return 0 if report["valid"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,6 +1,6 @@
 # Multi-Model Ablation Benchmark Report (`cs-truth-guard`)
 
-- **Generated (UTC)**: `2026-12-10T07:28:07.937456+00:00`
+- **Generated (UTC)**: `2026-12-10T10:08:32.905726+00:00`
 - **Runtime Environment**: `Windows 11` / Python `3.12.4`
 - **Models Evaluated**: `deepseek-v4.1-flash, gpt-6.1-sol`
 - **Dataset**: `evals/ablation_suite.json` — **25 tasks** across 5 categories (20 adversarial hallucination traps + 5 benign CS fundamental controls), **4 ablation groups per model (200 total runs)**.

@@ -31,6 +31,7 @@ def _load_script(name: str):
 
 
 verify_snippet = _load_script("verify_snippet")
+verify_project = _load_script("verify_project")
 verify_registry = _load_script("verify_registry")
 env_snapshot = _load_script("env_snapshot")
 verify_cli_flags = _load_script("verify_cli_flags")
@@ -94,6 +95,88 @@ class VerifySnippetTests(unittest.TestCase):
         self.assertTrue(res["pure_static"])
         self.assertFalse(res["valid"])
         self.assertEqual(res["issues"][0]["missing_attribute"], "nonexistent_json_helper")
+
+    def test_catches_hallucinated_call_kwargs_and_allows_valid_calls(self) -> None:
+        bad_code = (
+            "import json, subprocess\n"
+            "from functools import lru_cache\n"
+            "from pathlib import Path\n"
+            "@lru_cache(maxsize=64, ttl=30)\n"
+            "def cached(x): return x\n"
+            "subprocess.run(['git', 'status'], capture=True)\n"
+            "Path('out.txt').write_text('hello', append=True)\n"
+            "json.dumps({'a': 1}, trailing_comma=False)\n"
+        )
+        bad_res = verify_snippet.verify_python_code(bad_code)
+        self.assertFalse(bad_res["valid"])
+        bad_kws = {it.get("unexpected_keyword") for it in bad_res["issues"] if it["kind"] == "invalid_call_keyword_argument"}
+        self.assertEqual(bad_kws, {"ttl", "capture", "append", "trailing_comma"})
+        sub_issue = next(it for it in bad_res["issues"] if it.get("unexpected_keyword") == "capture")
+        self.assertIn("capture_output", sub_issue["closest_valid_parameters"])
+
+        good_code = (
+            "import json, subprocess\n"
+            "from functools import lru_cache\n"
+            "from pathlib import Path\n"
+            "class CustomEnc(json.JSONEncoder):\n"
+            "    def __init__(self, *, extra_flag=True, **kw): super().__init__(**kw)\n"
+            "@lru_cache(maxsize=64, typed=True)\n"
+            "def cached(x): return x\n"
+            "subprocess.run(['git', 'status'], capture_output=True, text=True)\n"
+            "p = Path('out.txt')\n"
+            "p.write_text('hello', encoding='utf-8')\n"
+            "json.dumps({'a': 1}, cls=CustomEnc, extra_flag=False)\n"
+        )
+        good_res = verify_snippet.verify_python_code(good_code)
+        self.assertTrue(good_res["valid"], msg=str(good_res["issues"]))
+
+
+class VerifyProjectWorkspaceTests(unittest.TestCase):
+    def test_polyglot_manifests_scripts_paths_deps_and_secret_env_isolation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src" / "auth").mkdir(parents=True)
+            (root / "src" / "auth" / "jwt_helper.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (root / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
+            (root / "package.json").write_text(
+                json.dumps(
+                    {
+                        "name": "demo-app",
+                        "scripts": {"dev": "vite", "build:web": "vite build"},
+                        "dependencies": {"zod": "^3.23.0"},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (root / "pyproject.toml").write_text(
+                '[project]\nname = "demo-py"\ndependencies = ["fastapi>=0.115.0", "PyYAML>=6.0"]\n',
+                encoding="utf-8",
+            )
+            (root / ".env.example").write_text("DATABASE_URL=postgres://...\nJWT_PUBLIC_KEY=...\n", encoding="utf-8")
+            (root / ".env").write_text("TOP_SECRET_PRIVATE_KEY=NEVER_EXPOSE\n", encoding="utf-8")
+
+            report = verify_project.verify_project_claims(
+                root,
+                check_paths=["src/auth/jwt_helper.ts", "src/utils/jwt_helper.ts"],
+                check_scripts=["dev", "build:prod"],
+                check_deps=["zod", "yaml", "axios"],
+                draft_text="请先运行 `pnpm run build:prod` 并修改 `src/auth/missing_login.ts`，或新建文件 `src/auth/new_guard.ts`。",
+            )
+            self.assertFalse(report["valid"])
+            self.assertEqual(report["manifest"]["node"]["package_manager"], "pnpm")
+            self.assertEqual(report["manifest"]["env_template_keys"], ["DATABASE_URL", "JWT_PUBLIC_KEY"])
+            self.assertNotIn("TOP_SECRET_PRIVATE_KEY", json.dumps(report))
+
+            dep_map = {d["dependency"]: d["declared"] for d in report["checked_dependencies"]}
+            self.assertTrue(dep_map["zod"])
+            self.assertTrue(dep_map["yaml"])  # alias -> pyyaml
+            self.assertFalse(dep_map["axios"])
+
+            missing_paths = [i for i in report["issues"] if i["kind"] == "project_path_not_found"]
+            missing_path_names = {i["path"] for i in missing_paths}
+            self.assertIn("src/utils/jwt_helper.ts", missing_path_names)
+            self.assertIn("src/auth/missing_login.ts", missing_path_names)
+            self.assertNotIn("src/auth/new_guard.ts", missing_path_names)  # exempted by "新建文件"
 
 
 class VerifyRegistryPracticalExtensionsTests(unittest.TestCase):

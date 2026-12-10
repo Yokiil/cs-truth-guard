@@ -380,6 +380,79 @@ class StopGuardEvidenceBindingTests(unittest.TestCase):
             self.assertEqual(out["decision"], "continue")
             self.assertIn("2401.12345", out["reason"])
 
+    def test_engineering_stop_gate_catches_broken_python_blocks_and_fake_project_scripts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp) / "project"
+            ws.mkdir()
+            (ws / "scripts").mkdir()
+            (ws / "scripts" / "deploy.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+            (ws / "package.json").write_text(
+                json.dumps({"name": "web", "scripts": {"dev": "vite", "build": "tsc && vite build"}}),
+                encoding="utf-8",
+            )
+
+            # 1. Hallucinated stdlib kwarg (`capture=True`) + nonexistent `npm run build:prod` -> BLOCKED
+            tp_bad = self._write_transcript(
+                tmp,
+                [
+                    {"type": "USER_INPUT", "content": "How to build and check git?"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": (
+                            "运行 `npm run build:prod` 打包，或执行以下脚本：\n"
+                            "```python\n"
+                            "import subprocess\n"
+                            "subprocess.run(['git', 'status'], capture=True)\n"
+                            "```\n"
+                        ),
+                    },
+                ],
+            )
+            res_bad = stop_guard.evaluate_stop_payload(
+                {
+                    "terminationReason": "NO_TOOL_CALL",
+                    "continuationActive": False,
+                    "transcriptPath": tp_bad,
+                    "cwd": str(ws),
+                }
+            )
+            self.assertEqual(res_bad["decision"], "continue")
+            self.assertIn("capture=", res_bad["reason"])
+            self.assertIn("capture_output", res_bad["reason"])
+            self.assertIn("build:prod", res_bad["reason"])
+
+            # 2. Valid Python + valid `npm run build` + explicitly labeled anti-pattern block -> ALLOWED
+            tp_good = self._write_transcript(
+                tmp,
+                [
+                    {"type": "USER_INPUT", "content": "Show anti-pattern and fix"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": (
+                            "不要写下面这种错误写法：\n"
+                            "```python\n"
+                            "import subprocess\n"
+                            "subprocess.run(['git', 'status'], capture=True)  # ❌ Error\n"
+                            "```\n"
+                            "正确做法是运行 `npm run build` 与 `scripts/deploy.sh`，并使用：\n"
+                            "```python\n"
+                            "import subprocess\n"
+                            "subprocess.run(['git', 'status'], capture_output=True)\n"
+                            "```\n"
+                        ),
+                    },
+                ],
+            )
+            res_good = stop_guard.evaluate_stop_payload(
+                {
+                    "terminationReason": "NO_TOOL_CALL",
+                    "continuationActive": False,
+                    "transcriptPath": tp_good,
+                    "cwd": str(ws),
+                }
+            )
+            self.assertEqual(res_good["decision"], "allow", msg=str(res_good))
+
 
 if __name__ == "__main__":
     unittest.main()

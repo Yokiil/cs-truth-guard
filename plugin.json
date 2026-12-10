@@ -1,13 +1,13 @@
 {
   "name": "cs-truth-guard",
-  "displayName": "CS & AI Truth Guard",
-  "version": "0.5.0",
+  "displayName": "CS & Engineering Truth Guard",
+  "version": "0.6.0",
   "repository": "https://github.com/Yokiil/cs-truth-guard",
-  "description": "Verification-assisted toolchain for CS and AI/LLM workflows: fast env snapshot, zero-execution Python snippet/AST pre-check, CLI/PowerShell flag validator, GitHub/URL/OpenAlex/arXiv/PyPI/npm checks, and per-ID Stop gate.",
+  "description": "Practical verification toolchain for software engineering & AI projects: workspace manifest/script/path grounding, zero-exec Python snippet & call-kwarg verifier, CLI flag validator, GitHub archive/dead-link/package checks, and code/script Stop gate.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
-    "核查本机及虚拟环境中的 Python/AI 包版本，并安全提取指定模块或文件的函数签名",
-    "校验一组 arXiv 论文编号与 PyPI 依赖包的注册状态及供应链信任信号",
-    "调用 truth-auditor 子智能体对一段技术方案做 CLEAN / DRIFT / FABRICATED 三色核验审计"
+    "盘点当前工程仓库的依赖清单、可用脚本命令与本机 Python/虚拟环境版本，确保方案与项目现有技术栈对齐",
+    "对一段 Python 代码做零执行预检，排查语法错误、坏导入以及不存在的类属性或函数关键字参数",
+    "核查一组 CLI 命令参数是否合法，并检查推荐的 GitHub 开源库是否已归档停更（Archived）及依赖包供应链信号"
   ]
 }

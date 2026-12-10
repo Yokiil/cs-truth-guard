@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compact (<1KB) local developer environment snapshot generator (v0.5.0).
+"""Compact (<1KB) local developer environment snapshot generator (v0.6.0).
 
 Eliminates the 15-20s first-turn "probe environment" round-trip by caching a lightweight,
 secret-free summary of the local OS, shell syntax constraints, Python + sibling Conda/.venv
