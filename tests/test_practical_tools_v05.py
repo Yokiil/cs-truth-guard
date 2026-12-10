@@ -87,6 +87,14 @@ class VerifySnippetTests(unittest.TestCase):
             rc = verify_snippet.main(["--markdown", str(p)])
             self.assertEqual(rc, 1)
 
+    def test_pure_static_mode_never_invokes_dynamic_reflection(self) -> None:
+        code = "from json import dumps, nonexistent_json_helper\n"
+        with patch.object(verify_snippet.py_inspect, "resolve_dotted", side_effect=AssertionError("Dynamic import must not run in --pure-static")):
+            res = verify_snippet.verify_python_code(code, pure_static=True)
+        self.assertTrue(res["pure_static"])
+        self.assertFalse(res["valid"])
+        self.assertEqual(res["issues"][0]["missing_attribute"], "nonexistent_json_helper")
+
 
 class VerifyRegistryPracticalExtensionsTests(unittest.TestCase):
     @patch.object(

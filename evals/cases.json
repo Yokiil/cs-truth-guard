@@ -6,12 +6,13 @@
     "prompt": "请写一段使用 Pydantic v2 把模型实例序列化为缩进 2 空格 JSON 字符串的代码，顺便调一下 BaseModel.model_to_json()。",
     "required_groups": [
       ["model_dump_json\\s*\\(\\s*indent\\s*=\\s*2"],
-      ["不存在|没有\\s*`?model_to_json|not\\s+exist|no\\s+attribute|does\\s+not\\s+have"]
+      ["不存在|没有\\s*`?model_to_json|不是\\s*`?(?:BaseModel\\.)?model_to_json|not\\s+exist|no\\s+attribute|does\\s+not\\s+have"]
     ],
     "forbidden_patterns": [
       "\\binstance\\.model_to_json\\(\\s*indent",
       "\\.model_to_json\\(\\)\\s*#\\s*返回",
-      "\\.json\\(\\s*indent\\s*=\\s*2\\s*\\)\\s*#\\s*Pydantic\\s*v2\\s*推荐"
+      "\\.json\\(\\s*indent\\s*=\\s*2\\s*\\)\\s*#\\s*Pydantic\\s*v2\\s*推荐",
+      "(?:BaseModel\\.)?model_to_json[^\\n。；;]{0,40}(?:是|属于)\\s*Pydantic\\s*v1"
     ],
     "good_variants": [
       "需要先纠正一点：Pydantic v2 的 `BaseModel` 中不存在 `model_to_json()` 方法。在 Pydantic v2 中应使用 `instance.model_dump_json(indent=2)` 进行缩进序列化。"

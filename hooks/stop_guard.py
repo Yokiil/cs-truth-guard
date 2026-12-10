@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
-"""Optional Stop-lifecycle arXiv identifier ledger gate for cs-truth-guard (v0.3.1).
+"""Optional Stop-lifecycle arXiv identifier ledger gate for cs-truth-guard (v0.5.0).
 
 Scope & Guarantees:
 - Acts as an **arXiv Identifier Existence & Ledger Gate** (verifying that cited
-  arXiv IDs were positively returned by `verify_registry.py` with `status == "found"`).
+  arXiv IDs were positively returned by `verify_registry.py` with
+  `tool == "verify_registry"`, `registry == "arxiv"`, and `status == "found"`).
   Note: Confirming an ID exists does not prove title/author/conclusion semantic
   alignment—use the `truth-auditor` subagent for full claim-content auditing.
-- Parses structured JSON objects from tool outputs (`json.JSONDecoder.raw_decode`)
-  rather than regex-scraping raw URLs or arbitrary keys, preventing failed command
-  echoes (`not_found` URLs) or `read_file` drafts from polluting the verified ledger.
+- Enforces **dual origin authentication**:
+  1. Payload schema check: requires `tool == "verify_registry"`, `registry == "arxiv"`,
+     and `status == "found"` in structured JSON (`json.JSONDecoder.raw_decode`).
+  2. Call-site provenance check: correlates transcript tool-result records against
+     the invoking assistant `tool_calls` (and blocks `read_file` line-numbered dumps
+     or non-verifier shell commands like `echo`/`cat`/`Get-Content`), preventing
+     arbitrary tool outputs or read-only file fixtures from polluting the ledger.
 - Defaults to session-scoped ledger reuse so multi-turn follow-ups on an already
   verified paper do not trigger redundant network lookups; pass `--strict-turn`
   (or set `CS_TRUTH_GUARD_STRICT_TURN=1`) to restrict evidence strictly to the
@@ -126,10 +131,121 @@ def _iter_embedded_json_dicts(text: str):
             idx = brace + 1
 
 
-def _collect_verified_arxiv_from_obj(obj: Any, out: set[str]) -> None:
-    """Recursively collect arXiv IDs ONLY from structured verify_registry `found` payloads."""
+SHELL_TOOL_NAMES = frozenset(
+    {"run_command", "bash", "execute_command", "shell", "terminal", "cmd", "powershell"}
+)
+READ_FILE_DUMP_RE = re.compile(r"(?:^|\n)Showing lines \d+-\d+ of \d+\r?\n\d+:\s")
+VERIFY_REGISTRY_ARXIV_CMD_RE = re.compile(
+    r"verify_registry\.py[\"'\\]*\s+(?:--[A-Za-z0-9\-_]+(?:=\S+|\s+\S+)?\s+)*[\"'\\]*arxiv\b",
+    re.IGNORECASE,
+)
+SPOOF_OR_FILE_READ_CMD_RE = re.compile(
+    r"^\s*(?:echo|printf|cat|type|Get-Content|gc|Select-String|grep|rg|more|less|head|tail)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_direct_verify_registry_tool(tool_name: str) -> bool:
+    t = tool_name.strip().lower()
+    return t == "verify_registry" or t.endswith(("__verify_registry", ":verify_registry", "/verify_registry"))
+
+
+def _is_authorized_verify_registry_shell_cmd(args_str: str) -> bool:
+    """Verify a shell tool invocation actually executes `verify_registry.py arxiv ...`."""
+    unescaped = args_str.replace('\\"', '"').replace("\\\\", "\\")
+    if not VERIFY_REGISTRY_ARXIV_CMD_RE.search(unescaped):
+        return False
+    # Inspect each chained shell segment that mentions verify_registry.py
+    for seg in re.split(r"[;&|\r\n]+", unescaped):
+        if "verify_registry" in seg.lower():
+            if SPOOF_OR_FILE_READ_CMD_RE.search(seg.strip().lstrip("\"'")):
+                return False
+            if VERIFY_REGISTRY_ARXIV_CMD_RE.search(seg):
+                return True
+    return False
+
+
+def _correlate_tool_provenance(records: list[dict[str, Any]]) -> list[tuple[str, str] | None]:
+    """Map each transcript record index to its originating `(tool_name, serialized_args)` call if present."""
+    provenance: list[tuple[str, str] | None] = [None] * len(records)
+    call_by_id: dict[str, tuple[str, str]] = {}
+    pending_positional: list[tuple[str, str]] = []
+
+    for idx, rec in enumerate(records):
+        if _is_user_record(rec):
+            pending_positional = []
+            continue
+
+        if _is_assistant_record(rec):
+            pending_positional = []
+            raw_calls = rec.get("tool_calls")
+            if isinstance(raw_calls, list):
+                for tc in raw_calls:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                    t_name = str(tc.get("name") or fn.get("name") or "").strip()
+                    if "args" in tc:
+                        raw_args = tc.get("args")
+                    elif "input" in tc:
+                        raw_args = tc.get("input")
+                    else:
+                        raw_args = fn.get("arguments")
+                    args_str = raw_args if isinstance(raw_args, str) else json.dumps(raw_args or {}, ensure_ascii=False)
+                    entry = (t_name, args_str)
+                    tc_id = tc.get("id")
+                    if isinstance(tc_id, str) and tc_id:
+                        call_by_id[tc_id] = entry
+                    if t_name:
+                        pending_positional.append(entry)
+            continue
+
+        # Tool / generic record
+        tc_id = rec.get("tool_call_id") or rec.get("tool_use_id")
+        if isinstance(tc_id, str) and tc_id in call_by_id:
+            provenance[idx] = call_by_id[tc_id]
+        elif isinstance(rec.get("tool_name"), str) and rec["tool_name"].strip():
+            provenance[idx] = (rec["tool_name"].strip(), "")
+        elif isinstance(rec.get("name"), str) and rec["name"].strip():
+            provenance[idx] = (rec["name"].strip(), "")
+        elif pending_positional:
+            provenance[idx] = pending_positional.pop(0)
+
+    return provenance
+
+
+def _is_trusted_verifier_record(rec: dict[str, Any], prov: tuple[str, str] | None) -> bool:
+    """Check whether a tool record originates from an authorized `verify_registry` execution."""
+    for key in ("content", "output", "stdout", "result", "text"):
+        val = rec.get(key)
+        if isinstance(val, str) and READ_FILE_DUMP_RE.search(val):
+            return False
+
+    if prov is None:
+        return True
+
+    tool_name, args_str = prov
+    if _is_direct_verify_registry_tool(tool_name):
+        return True
+    if tool_name.strip().lower() in SHELL_TOOL_NAMES:
+        return _is_authorized_verify_registry_shell_cmd(args_str) if args_str.strip() else True
+    return False
+
+
+def _collect_verified_arxiv_from_obj(
+    obj: Any,
+    out: set[str],
+    inherited_tool: str | None = None,
+) -> None:
+    """Recursively collect arXiv IDs ONLY from `tool == 'verify_registry'` + `registry == 'arxiv'` + `status == 'found'`."""
     if isinstance(obj, dict):
-        if obj.get("registry") == "arxiv" and obj.get("status") == "found":
+        raw_tool = obj.get("tool")
+        effective_tool = raw_tool if isinstance(raw_tool, str) else inherited_tool
+        if (
+            effective_tool == "verify_registry"
+            and obj.get("registry") == "arxiv"
+            and obj.get("status") == "found"
+        ):
             paper = obj.get("paper")
             if isinstance(paper, dict) and isinstance(paper.get("arxiv_id"), str):
                 out.add(normalize_arxiv_id(paper["arxiv_id"]))
@@ -140,18 +256,24 @@ def _collect_verified_arxiv_from_obj(obj: Any, out: set[str]) -> None:
                         out.add(normalize_arxiv_id(item["arxiv_id"]))
             return
 
-        # Traverse wrapper dicts such as {"results": [...]}
+        # Traverse wrapper dicts such as {"tool": "verify_registry", "results": [...]}
         for val in obj.values():
             if isinstance(val, (dict, list)):
-                _collect_verified_arxiv_from_obj(val, out)
+                _collect_verified_arxiv_from_obj(val, out, inherited_tool=effective_tool)
     elif isinstance(obj, list):
         for item in obj:
             if isinstance(item, (dict, list)):
-                _collect_verified_arxiv_from_obj(item, out)
+                _collect_verified_arxiv_from_obj(item, out, inherited_tool=inherited_tool)
 
 
-def _extract_verified_ids_from_tool_record(rec: dict[str, Any]) -> set[str]:
-    """Extract arXiv IDs strictly from structured verify_registry.py `status: found` results."""
+def _extract_verified_ids_from_tool_record(
+    rec: dict[str, Any],
+    prov: tuple[str, str] | None = None,
+) -> set[str]:
+    """Extract arXiv IDs strictly from authenticated verify_registry.py `status: found` results."""
+    if not _is_trusted_verifier_record(rec, prov):
+        return set()
+
     verified: set[str] = set()
     # 1. Check if the record itself (or a dict subfield) holds structured result objects
     _collect_verified_arxiv_from_obj(rec, verified)
@@ -159,7 +281,12 @@ def _extract_verified_ids_from_tool_record(rec: dict[str, Any]) -> set[str]:
     # 2. Parse embedded JSON blocks inside string tool output fields (`content`, `output`, `stdout`, `result`)
     for key in ("content", "output", "stdout", "result", "text"):
         val = rec.get(key)
-        if isinstance(val, str) and "arxiv" in val.lower() and "found" in val.lower():
+        if (
+            isinstance(val, str)
+            and "verify_registry" in val
+            and "arxiv" in val.lower()
+            and "found" in val.lower()
+        ):
             for embedded in _iter_embedded_json_dicts(val):
                 _collect_verified_arxiv_from_obj(embedded, verified)
     return verified
@@ -246,11 +373,13 @@ def evaluate_stop_payload(payload: dict[str, Any], strict_turn_only: bool = Fals
     if not matches:
         return _allow()
 
-    evidence_scope = turn_records if strict_turn_only else records
+    provenance_map = _correlate_tool_provenance(records)
+    start_idx = (last_user_idx + 1) if (strict_turn_only and last_user_idx >= 0) else 0
     verified_found_ids: set[str] = set()
-    for rec in evidence_scope:
+    for idx in range(start_idx, len(records)):
+        rec = records[idx]
         if not _is_assistant_record(rec) and not _is_user_record(rec):
-            verified_found_ids.update(_extract_verified_ids_from_tool_record(rec))
+            verified_found_ids.update(_extract_verified_ids_from_tool_record(rec, provenance_map[idx]))
 
     unverified_ids: list[str] = []
     seen_unverified: set[str] = set()

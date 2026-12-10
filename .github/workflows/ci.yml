@@ -32,3 +32,6 @@ jobs:
 
       - name: Run offline evaluation rubric calibration self-test
         run: python evals/run_eval.py --self-test
+
+      - name: Verify offline re-grading of committed 200-trial ablation logs
+        run: python evals/run_ablation_experiment.py --regrade-only

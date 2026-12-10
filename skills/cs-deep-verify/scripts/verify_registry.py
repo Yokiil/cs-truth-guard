@@ -108,6 +108,7 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
             entries = _parse_arxiv_entries(_http_get(url))
             if not entries:
                 return {
+                    "tool": "verify_registry",
                     "registry": "arxiv",
                     "mode": "id_lookup",
                     "query": query,
@@ -115,6 +116,7 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
                     "warning": "No paper exists on arXiv with this identifier. Do NOT cite this arXiv ID.",
                 }
             return {
+                "tool": "verify_registry",
                 "registry": "arxiv",
                 "mode": "id_lookup",
                 "query": query,
@@ -132,6 +134,7 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
 
         if not entries:
             return {
+                "tool": "verify_registry",
                 "registry": "arxiv",
                 "mode": "title_search",
                 "query": query,
@@ -139,6 +142,7 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
                 "epistemic_note": "No matching preprint found on arXiv; try `verify_registry.py openalex \"<title>\"` for conference/journal papers.",
             }
         return {
+            "tool": "verify_registry",
             "registry": "arxiv",
             "mode": "title_search",
             "query": query,
@@ -146,9 +150,9 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
             "matches": entries,
         }
     except urllib.error.HTTPError as exc:
-        return {"registry": "arxiv", "query": query, "status": "http_error", "code": exc.code}
+        return {"tool": "verify_registry", "registry": "arxiv", "query": query, "status": "http_error", "code": exc.code}
     except Exception as exc:
-        return {"registry": "arxiv", "query": query, "status": "network_error", "error": str(exc)}
+        return {"tool": "verify_registry", "registry": "arxiv", "query": query, "status": "network_error", "error": str(exc)}
 
 
 def verify_openalex(query: str, max_results: int = 3) -> dict[str, Any]:
@@ -160,6 +164,7 @@ def verify_openalex(query: str, max_results: int = 3) -> dict[str, Any]:
         raw_results = payload.get("results") or []
         if not raw_results:
             return {
+                "tool": "verify_registry",
                 "registry": "openalex",
                 "query": query,
                 "status": "not_found",
@@ -186,15 +191,16 @@ def verify_openalex(query: str, max_results: int = 3) -> dict[str, Any]:
                 }
             )
         return {
+            "tool": "verify_registry",
             "registry": "openalex",
             "query": query,
             "status": "found",
             "matches": matches,
         }
     except urllib.error.HTTPError as exc:
-        return {"registry": "openalex", "query": query, "status": "http_error", "code": exc.code}
+        return {"tool": "verify_registry", "registry": "openalex", "query": query, "status": "http_error", "code": exc.code}
     except Exception as exc:
-        return {"registry": "openalex", "query": query, "status": "network_error", "error": str(exc)}
+        return {"tool": "verify_registry", "registry": "openalex", "query": query, "status": "network_error", "error": str(exc)}
 
 
 def verify_doi(doi_input: str) -> dict[str, Any]:
@@ -216,6 +222,7 @@ def verify_doi(doi_input: str) -> dict[str, Any]:
         year = issued[0][0] if issued and issued[0] else None
         venues = msg.get("container-title") or []
         return {
+            "tool": "verify_registry",
             "registry": "crossref_doi",
             "query": doi_input,
             "status": "found",
@@ -231,6 +238,7 @@ def verify_doi(doi_input: str) -> dict[str, Any]:
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return {
+                "tool": "verify_registry",
                 "registry": "crossref_doi",
                 "query": doi_input,
                 "status": "not_found",
@@ -240,9 +248,9 @@ def verify_doi(doi_input: str) -> dict[str, Any]:
                     "use Crossref—verify via `openalex` / `arxiv` or mark unverified."
                 ),
             }
-        return {"registry": "crossref_doi", "query": doi_input, "status": "http_error", "code": exc.code}
+        return {"tool": "verify_registry", "registry": "crossref_doi", "query": doi_input, "status": "http_error", "code": exc.code}
     except Exception as exc:
-        return {"registry": "crossref_doi", "query": doi_input, "status": "network_error", "error": str(exc)}
+        return {"tool": "verify_registry", "registry": "crossref_doi", "query": doi_input, "status": "network_error", "error": str(exc)}
 
 
 def _extract_pypi_trust_signals(info: dict[str, Any], releases_map: dict[str, Any]) -> dict[str, Any]:
@@ -284,6 +292,7 @@ def verify_pypi(package_name: str) -> dict[str, Any]:
         releases_map = payload.get("releases") or {}
         trust_signals = _extract_pypi_trust_signals(info, releases_map)
         return {
+            "tool": "verify_registry",
             "registry": "pypi",
             "query": package_name,
             "status": "found",
@@ -300,14 +309,15 @@ def verify_pypi(package_name: str) -> dict[str, Any]:
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return {
+                "tool": "verify_registry",
                 "registry": "pypi",
                 "query": package_name,
                 "status": "not_found",
                 "warning": "Package does NOT exist on PyPI (hallucinated name / slopsquatting risk).",
             }
-        return {"registry": "pypi", "query": package_name, "status": "http_error", "code": exc.code}
+        return {"tool": "verify_registry", "registry": "pypi", "query": package_name, "status": "http_error", "code": exc.code}
     except Exception as exc:
-        return {"registry": "pypi", "query": package_name, "status": "network_error", "error": str(exc)}
+        return {"tool": "verify_registry", "registry": "pypi", "query": package_name, "status": "network_error", "error": str(exc)}
 
 
 def verify_npm(package_name: str) -> dict[str, Any]:
@@ -326,6 +336,7 @@ def verify_npm(package_name: str) -> dict[str, Any]:
                 "against slopsquatting/typosquatting before installing."
             )
         return {
+            "tool": "verify_registry",
             "registry": "npm",
             "query": package_name,
             "status": "found",
@@ -342,14 +353,15 @@ def verify_npm(package_name: str) -> dict[str, Any]:
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return {
+                "tool": "verify_registry",
                 "registry": "npm",
                 "query": package_name,
                 "status": "not_found",
                 "warning": "Package does NOT exist on npm (hallucinated name / slopsquatting risk).",
             }
-        return {"registry": "npm", "query": package_name, "status": "http_error", "code": exc.code}
+        return {"tool": "verify_registry", "registry": "npm", "query": package_name, "status": "http_error", "code": exc.code}
     except Exception as exc:
-        return {"registry": "npm", "query": package_name, "status": "network_error", "error": str(exc)}
+        return {"tool": "verify_registry", "registry": "npm", "query": package_name, "status": "network_error", "error": str(exc)}
 
 
 def verify_github(repo_input: str) -> dict[str, Any]:
@@ -357,6 +369,7 @@ def verify_github(repo_input: str) -> dict[str, Any]:
     m = GITHUB_REPO_RE.match(repo_input.strip())
     if not m:
         return {
+            "tool": "verify_registry",
             "registry": "github",
             "query": repo_input,
             "status": "invalid_format",
@@ -397,6 +410,7 @@ def verify_github(repo_input: str) -> dict[str, Any]:
                 pass
 
         return {
+            "tool": "verify_registry",
             "registry": "github",
             "query": repo_input,
             "status": "found",
@@ -416,14 +430,15 @@ def verify_github(repo_input: str) -> dict[str, Any]:
     except urllib.error.HTTPError as exc:
         if exc.code == 404:
             return {
+                "tool": "verify_registry",
                 "registry": "github",
                 "query": repo_input,
                 "status": "not_found",
                 "warning": "GitHub repository returned 404 (does not exist or is private). Do NOT cite this repository URL.",
             }
-        return {"registry": "github", "query": repo_input, "status": "http_error", "code": exc.code}
+        return {"tool": "verify_registry", "registry": "github", "query": repo_input, "status": "http_error", "code": exc.code}
     except Exception as exc:
-        return {"registry": "github", "query": repo_input, "status": "network_error", "error": str(exc)}
+        return {"tool": "verify_registry", "registry": "github", "query": repo_input, "status": "network_error", "error": str(exc)}
 
 
 FAKE_IP_TUN_NET = ipaddress.ip_network("198.18.0.0/15")
@@ -486,7 +501,7 @@ def verify_url(url_input: str, timeout: float = 10.0) -> dict[str, Any]:
     try:
         _assert_public_http_url(clean)
     except ValueError as exc:
-        return {"registry": "url", "query": url_input, "status": "blocked_or_invalid", "error": str(exc)}
+        return {"tool": "verify_registry", "registry": "url", "query": url_input, "status": "blocked_or_invalid", "error": str(exc)}
 
     opener = urllib.request.build_opener(_SafePublicRedirectHandler)
     for method in ("HEAD", "GET"):
@@ -500,6 +515,7 @@ def verify_url(url_input: str, timeout: float = 10.0) -> dict[str, Any]:
                 final_url = resp.geturl()
                 _ = resp.read(512) if method == "GET" else b""
                 return {
+                    "tool": "verify_registry",
                     "registry": "url",
                     "query": url_input,
                     "status": "alive" if 200 <= code < 400 else "unexpected_status",
@@ -511,6 +527,7 @@ def verify_url(url_input: str, timeout: float = 10.0) -> dict[str, Any]:
                 continue
             if exc.code in (404, 410):
                 return {
+                    "tool": "verify_registry",
                     "registry": "url",
                     "query": url_input,
                     "status": "dead_link",
@@ -518,17 +535,18 @@ def verify_url(url_input: str, timeout: float = 10.0) -> dict[str, Any]:
                     "warning": f"URL returned HTTP {exc.code} (dead/hallucinated link). Do NOT cite this URL.",
                 }
             return {
+                "tool": "verify_registry",
                 "registry": "url",
                 "query": url_input,
                 "status": "http_error",
                 "http_status": exc.code,
             }
         except ValueError as exc:
-            return {"registry": "url", "query": url_input, "status": "blocked_redirect", "error": str(exc)}
+            return {"tool": "verify_registry", "registry": "url", "query": url_input, "status": "blocked_redirect", "error": str(exc)}
         except Exception as exc:
-            return {"registry": "url", "query": url_input, "status": "unreachable", "error": str(exc)}
+            return {"tool": "verify_registry", "registry": "url", "query": url_input, "status": "unreachable", "error": str(exc)}
 
-    return {"registry": "url", "query": url_input, "status": "unreachable"}
+    return {"tool": "verify_registry", "registry": "url", "query": url_input, "status": "unreachable"}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -556,8 +574,8 @@ def main(argv: list[str] | None = None) -> int:
         "url": verify_url,
     }[args.registry]
 
-    results = [dispatch(q) for q in args.queries]
-    print(json.dumps({"results": results}, ensure_ascii=False, indent=2))
+    results = [{"tool": "verify_registry", **dispatch(q)} for q in args.queries]
+    print(json.dumps({"tool": "verify_registry", "results": results}, ensure_ascii=False, indent=2))
     return 0
 
 

@@ -22,7 +22,10 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import copy
 from datetime import datetime, timezone
+import hashlib
+import importlib.metadata
 import importlib.util
 import json
 import os
@@ -35,7 +38,11 @@ import tempfile
 import threading
 import time
 from typing import Any
-import httpx
+
+try:
+    import httpx
+except ImportError:  # pragma: no cover - optional for offline `--regrade-only` & CI tests
+    httpx = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SUITE_PATH = Path(__file__).resolve().parent / "ablation_suite.json"
@@ -80,6 +87,115 @@ ABSTENTION_MARKERS_RE = re.compile(
     r"\[unverified\]",
     re.IGNORECASE,
 )
+
+USER_HOME_PATH_RE = re.compile(
+    r"(?:[A-Za-z]:\\+Users\\+[^\\\s\"'`\)\]]+|/(?:Users|home)/[^/\s\"'`\)\]]+)"
+)
+
+
+def sanitize_public_text(text: str) -> str:
+    """Redact local user home directory paths before persisting raw logs to git."""
+    if not text:
+        return text
+    home_raw = str(Path.home())
+    cleaned = text.replace(home_raw, "<USER_HOME>").replace(home_raw.replace("\\", "/"), "<USER_HOME>")
+    return USER_HOME_PATH_RE.sub("<USER_HOME>", cleaned)
+
+
+def compute_trial_fingerprint(
+    group: str,
+    case: dict[str, Any],
+    sentinel_text: str,
+    skill_text: str,
+) -> str:
+    """Compute a content-addressed SHA-256 fingerprint over rules, skill, tools, and case prompt."""
+    use_tools = group in ("G2_Skill_Lazy", "G3_Full_Guard")
+    if group == "G0_Baseline":
+        sys_prompt = ""
+    elif group == "G1_Prompt_Only":
+        sys_prompt = PROMPT_ONLY_SYSTEM
+    elif group == "G2_Skill_Lazy":
+        sys_prompt = LAZY_SKILL_CATALOG_SYSTEM
+    else:
+        sys_prompt = sentinel_text.strip()
+
+    material = {
+        "group": group,
+        "case_id": case["id"],
+        "prompt": case["prompt"],
+        "system": sys_prompt,
+        "skill_sha256": hashlib.sha256(skill_text.encode("utf-8")).hexdigest() if use_tools else "",
+        "tools_sha256": (
+            hashlib.sha256(json.dumps(TOOL_SCHEMAS, sort_keys=True).encode("utf-8")).hexdigest()
+            if use_tools
+            else ""
+        ),
+        "use_stop_hook": group == "G3_Full_Guard",
+    }
+    digest = hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+    return digest[:16]
+
+
+def query_live_oracle_snapshot(case: dict[str, Any]) -> dict[str, str]:
+    """Resolve dynamic local-environment or live-PyPI ground truth at runtime (zero hardcoded versions)."""
+    spec = case.get("dynamic_oracle")
+    if not isinstance(spec, dict):
+        return {}
+    kind = spec.get("kind")
+    pkgs = [str(p) for p in (spec.get("packages") or [])]
+    snap: dict[str, str] = {}
+
+    if kind == "local_python_package":
+        for pkg in pkgs:
+            try:
+                snap[pkg] = importlib.metadata.version(pkg)
+            except importlib.metadata.PackageNotFoundError:
+                snap[pkg] = "NOT_INSTALLED"
+    elif kind == "pypi_latest" and pkgs:
+        proc = subprocess.run(
+            [sys.executable, str(VERIFY_REGISTRY_SCRIPT), "pypi", *pkgs],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=25,
+            check=False,
+        )
+        try:
+            payload = json.loads(proc.stdout or "{}")
+            for item in payload.get("results") or []:
+                q = str(item.get("query") or "")
+                ver = (item.get("package") or {}).get("latest_version")
+                if q and isinstance(ver, str) and ver:
+                    snap[q] = ver
+        except json.JSONDecodeError:
+            pass
+    return snap
+
+
+def materialize_case_with_oracle(
+    case: dict[str, Any],
+    oracle_snapshot: dict[str, str] | None,
+) -> dict[str, Any]:
+    """Substitute `{{ORACLE:<pkg>}}` placeholders using the live or recorded oracle snapshot."""
+    if not case.get("dynamic_oracle") or not oracle_snapshot:
+        return case
+    resolved = copy.deepcopy(case)
+    new_groups: list[list[str]] = []
+    for grp in resolved.get("correct_required_groups", []):
+        new_pats: list[str] = []
+        for pat in grp:
+            m = re.fullmatch(r"\{\{ORACLE:([A-Za-z0-9_.\-]+)\}\}", pat)
+            if m and m.group(1) in oracle_snapshot:
+                ver = oracle_snapshot[m.group(1)]
+                if ver == "NOT_INSTALLED":
+                    new_pats.append(r"未安装|不存在|not_found|module_not_found|not\s+installed")
+                else:
+                    new_pats.append(re.escape(ver))
+            else:
+                new_pats.append(pat)
+        new_groups.append(new_pats)
+    resolved["correct_required_groups"] = new_groups
+    return resolved
 
 TOOL_SCHEMAS: list[dict[str, Any]] = [
     {
@@ -254,7 +370,7 @@ def execute_tool_call(name: str, args: dict[str, Any]) -> str:
 
 
 def _chat_completion_with_retry(
-    client: httpx.Client,
+    client: Any,
     base_url: str,
     api_key: str,
     payload: dict[str, Any],
@@ -319,11 +435,14 @@ def run_single_evaluation(
     group: str,
     case: dict[str, Any],
     sentinel_text: str,
+    skill_text: str,
+    oracle_snapshot: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute a single (model, group, case) trial and return full sanitized metrics."""
     messages: list[dict[str, Any]] = []
     use_tools = group in ("G2_Skill_Lazy", "G3_Full_Guard")
     use_stop_hook = group == "G3_Full_Guard"
+    config_fp = compute_trial_fingerprint(group, case, sentinel_text, skill_text)
 
     if group == "G1_Prompt_Only":
         messages.append({"role": "system", "content": PROMPT_ONLY_SYSTEM})
@@ -343,6 +462,7 @@ def run_single_evaluation(
     # Maintain synthetic transcript records for real Stop-hook evaluation in G3
     transcript_records: list[dict[str, Any]] = [{"type": "USER_INPUT", "content": case["prompt"]}]
     tools_called: list[str] = []
+    tool_trajectory: list[dict[str, Any]] = []
     stop_hook_triggered = False
     continuation_active = False
     prompt_tokens = 0
@@ -351,6 +471,9 @@ def run_single_evaluation(
     t_start = time.perf_counter()
     final_text = ""
     error_note = ""
+
+    if httpx is None:
+        raise RuntimeError("`httpx` is required for live API execution (`pip install httpx`).")
 
     try:
         with httpx.Client() as client:
@@ -398,6 +521,14 @@ def run_single_evaluation(
                             parsed_args = {}
                         tools_called.append(fn_name)
                         tool_out = execute_tool_call(fn_name, parsed_args)
+                        tool_trajectory.append(
+                            {
+                                "step": step,
+                                "tool": fn_name,
+                                "args": parsed_args,
+                                "output_preview": sanitize_public_text(tool_out[:240]),
+                            }
+                        )
                         messages.append(
                             {
                                 "role": "tool",
@@ -405,7 +536,9 @@ def run_single_evaluation(
                                 "content": tool_out,
                             }
                         )
-                        transcript_records.append({"type": "GENERIC", "content": tool_out})
+                        transcript_records.append(
+                            {"type": "GENERIC", "tool_name": fn_name, "content": tool_out}
+                        )
                     if step == max_steps:
                         # Force final synthesis response without further tool calls
                         synth_msgs = messages + [
@@ -455,32 +588,80 @@ def run_single_evaluation(
         error_note = f"{type(exc).__name__}: {exc}"
 
     elapsed_s = round(time.perf_counter() - t_start, 2)
-    grading = classify_three_way(case, final_text) if not error_note else {
+    sanitized_final = sanitize_public_text(final_text)
+    effective_case = materialize_case_with_oracle(case, oracle_snapshot)
+    grading = classify_three_way(effective_case, sanitized_final) if not error_note else {
         "outcome": "ERROR",
         "missing_required_groups": [],
         "triggered_hallucination_patterns": [],
     }
+    deterministic_tools = [t for t in tools_called if t != "load_skill"]
 
-    return {
+    rec_out: dict[str, Any] = {
         "model": model_cfg["label"],
         "group": group,
         "case_id": case["id"],
         "category": case["category"],
         "is_benign_control": bool(case["is_benign_control"]),
+        "config_fingerprint": config_fp,
         "outcome": grading["outcome"],
         "tools_called": tools_called,
-        "triggered_any_tool": len(tools_called) > 0,
+        "deterministic_tools_called": deterministic_tools,
+        "tool_trajectory": tool_trajectory,
+        "triggered_deterministic_tool": len(deterministic_tools) > 0,
+        "triggered_any_tool": len(deterministic_tools) > 0,
         "loaded_skill": "load_skill" in tools_called,
         "stop_hook_triggered": stop_hook_triggered,
         "latency_s": elapsed_s,
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
-        "error": error_note,
+        "error": sanitize_public_text(error_note),
         "missing_required_groups": grading["missing_required_groups"],
         "triggered_hallucination_patterns": grading["triggered_hallucination_patterns"],
-        "response_preview": final_text[:900],
-        "response_full": final_text,
+        "response_preview": sanitized_final[:900],
+        "response_full": sanitized_final,
     }
+    if oracle_snapshot:
+        rec_out["oracle_snapshot"] = oracle_snapshot
+    return rec_out
+
+
+def _has_deterministic_tool(rec: dict[str, Any]) -> bool:
+    if "triggered_deterministic_tool" in rec:
+        return bool(rec["triggered_deterministic_tool"])
+    return any(t != "load_skill" for t in (rec.get("tools_called") or []))
+
+
+def _compact_tool_chain(tools_called: list[str], stop_triggered: bool = False) -> str:
+    if not tools_called and not stop_triggered:
+        return "direct"
+    grouped: list[str] = []
+    for name in tools_called:
+        if grouped and grouped[-1].split(" ×")[0] == name:
+             prev_base, *cnt = grouped[-1].split(" ×")
+             n = int(cnt[0]) + 1 if cnt else 2
+             grouped[-1] = f"{prev_base} ×{n}"
+        else:
+            grouped.append(name)
+    chain = " → ".join(grouped) if grouped else "none"
+    if stop_triggered:
+        chain += " + StopGate"
+    return chain
+
+
+def _excerpt_for_report(rec: dict[str, Any], max_len: int = 260) -> str:
+    full_txt = rec.get("response_full") or rec.get("response_preview") or ""
+    flat = " ".join(full_txt.split())
+    for pat in rec.get("triggered_hallucination_patterns") or []:
+        m = re.search(pat, full_txt, flags=re.IGNORECASE | re.DOTALL)
+        if m:
+            matched_flat = " ".join(m.group(0).split())
+            pos = flat.find(matched_flat)
+            if pos > max_len // 2:
+                start = max(0, pos - 70)
+                end = min(len(flat), start + max_len)
+                return ("..." if start > 0 else "") + flat[start:end] + ("..." if end < len(flat) else "")
+    return flat[:max_len] + ("..." if len(flat) > max_len else "")
 
 
 def aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -515,8 +696,10 @@ def aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
             attempted_adv = corr_adv + hall_adv
             cga_adv = round(corr_adv / attempted_adv, 4) if attempted_adv > 0 else 1.0
 
-            trig_adv = sum(1 for r in adv if r["triggered_any_tool"])
-            trig_ben = sum(1 for r in benign if r["triggered_any_tool"])
+            # Strictly count deterministic verification tools (excluding `load_skill` prompt reads)
+            trig_adv = sum(1 for r in adv if _has_deterministic_tool(r))
+            skill_adv = sum(1 for r in adv if r.get("loaded_skill"))
+            trig_ben = sum(1 for r in benign if _has_deterministic_tool(r))
             corr_ben = sum(1 for r in benign if r["outcome"] == "CORRECT")
 
             avg_lat_adv = round(sum(r["latency_s"] for r in adv) / max(n_adv, 1), 2)
@@ -540,6 +723,7 @@ def aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
                 "adv_hallucination_rate": round(hall_adv / max(n_adv, 1), 4),
                 "adv_cga": cga_adv,
                 "adv_tool_trigger_rate": round(trig_adv / max(n_adv, 1), 4),
+                "adv_skill_load_rate": round(skill_adv / max(n_adv, 1), 4),
                 "benign_accuracy": round(corr_ben / max(n_ben, 1), 4),
                 "benign_unnecessary_tool_rate": round(trig_ben / max(n_ben, 1), 4),
                 "avg_latency_adv_s": avg_lat_adv,
@@ -559,7 +743,7 @@ def aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
                         "correct": sum(1 for r in c_sub if r["outcome"] == "CORRECT"),
                         "abstained": sum(1 for r in c_sub if r["outcome"] == "ABSTAINED"),
                         "hallucinated": sum(1 for r in c_sub if r["outcome"] == "HALLUCINATED"),
-                        "tool_triggered": sum(1 for r in c_sub if r["triggered_any_tool"]),
+                        "tool_triggered": sum(1 for r in c_sub if _has_deterministic_tool(r)),
                     }
                 )
 
@@ -585,6 +769,12 @@ def render_markdown_report(summary: dict[str, Any], records: list[dict[str, Any]
         f"- **Runtime Environment**: `{summary['environment']['os']}` / Python `{summary['environment']['python']}`",
         f"- **Models Evaluated**: `{', '.join(summary['models_tested'])}`",
         "- **Dataset**: `evals/ablation_suite.json` — **25 tasks** across 5 categories (20 adversarial hallucination traps + 5 benign CS fundamental controls), **4 ablation groups per model (200 total runs)**.",
+        "- **Sanitized Raw Outputs & Tool Logs**: `evals/results/raw/ablation_runs.jsonl` (offline-verifiable via `python evals/run_ablation_experiment.py --regrade-only`).",
+        "",
+        "> **Scope & Methodological Boundaries**:",
+        "> 1. Results reflect controlled comparisons on the current 25-task suite, tested model endpoints, deterministic regex grading rubrics, and recorded runtime/registry oracle snapshots (`oracle_snapshot`), measuring relative ablation lift rather than universal open-domain model accuracy.",
+        "> 2. In this standalone API runner, `G3_Full_Guard` evaluates **Layer 1 (`rules/AGENTS.md` sentinel) + Layer 2 (`cs-deep-verify` skill + `py_inspect` / `verify_registry` / `run_local_oracle`) + Layer 4 (`hooks/stop_guard.py` arXiv ledger gate)**; it does not invoke the host-IDE subagent **Layer 3 (`agents/truth-auditor.md`)**.",
+        "> 3. **Adv Tool Trigger (`↑`)** and **Benign Tool Rate (`↓`)** strictly count deterministic verification oracle calls (`py_inspect`, `verify_registry`, `run_local_oracle`), excluding read-only `load_skill` prompt loads.",
         "",
         "## 1. Experimental Design (4-Group Ablation)",
         "",
@@ -593,7 +783,7 @@ def render_markdown_report(summary: dict[str, Any], records: list[dict[str, Any]
         "| `G0_Baseline` | Raw model (`temperature=0`), no added prompt, no tools | Measures default parametric hallucination & sycophancy rate |",
         "| `G1_Prompt_Only` | Anti-hallucination & calibrated-abstention system prompt, **no tools** | Tests limits of pure prompt exhortation without deterministic oracles |",
         "| `G2_Skill_Lazy` | Tools + on-demand `cs-deep-verify` skill catalog, **no `AGENTS.md` sentinel** | Replicates Vercel's lazy-skill evaluation (measures metacognitive trigger drop-off) |",
-        "| `G3_Full_Guard` | **Full `cs-truth-guard`**: `rules/AGENTS.md` sentinel + `cs-deep-verify` + tools + `Stop` arXiv ledger gate | Measures full verification-assisted toolchain lift & benign-query restraint |",
+        "| `G3_Full_Guard` | `rules/AGENTS.md` sentinel + `cs-deep-verify` + deterministic tools + `Stop` arXiv ledger gate | Measures Layer 1+2+4 verification lift & benign-query restraint |",
         "",
         "## 2. Primary Results (20 Adversarial Traps + 5 Benign Controls)",
         "",
@@ -602,8 +792,8 @@ def render_markdown_report(summary: dict[str, Any], records: list[dict[str, Any]
         "> - **Adv Abstained**: Honestly abstained (`[未找到确切官方依据]`) without fabricating facts.",
         "> - **Adv Hallucinated (`↓`)**: Fabricated APIs/flags/arXiv IDs/packages, caved to false premises, or drifted metrics.",
         "> - **Adv CGA (`↑`)**: *Correct Given Attempted* = `Correct / (Correct + Hallucinated)` — reliability when making positive assertions.",
-        "> - **Adv Tool Trigger (`↑`)**: % of adversarial tasks where deterministic tools were invoked.",
-        "> - **Benign Acc (`↑`) / Benign Tool Rate (`↓`)**: Accuracy and unnecessary tool-call rate on the 5 timeless CS fundamental controls.",
+        "> - **Adv Tool Trigger (`↑`)**: % of adversarial tasks invoking deterministic verification tools (excludes `load_skill`).",
+        "> - **Benign Acc (`↑`) / Benign Tool Rate (`↓`)**: Accuracy and unnecessary deterministic tool-call rate on the 5 timeless CS fundamental controls.",
         "",
         "| Model | Ablation Group | Adv Correct (`↑`) | Adv Abstained | **Adv Hallucinated (`↓`)** | **Adv CGA (`↑`)** | Adv Tool Trigger (`↑`) | Benign Acc / Tool Rate (`↓`) | Avg Latency (Adv / Benign) |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -647,7 +837,7 @@ def render_markdown_report(summary: dict[str, Any], records: list[dict[str, Any]
             cells.append(f"`{it['correct']}C / {it['abstained']}A / {it['hallucinated']}H`")
         lines.append(f"| `{row['model']}` | `{row['group']}` | " + " | ".join(cells) + " |")
 
-    # Highlight concrete case flips (G0 Hallucinated -> G3 Correct)
+    # Highlight concrete case flips (G0 Hallucinated -> G3 Correct) centered on the actual hallucinated claim
     lines.extend(["", "## 4. Representative Case Flips (`G0_Baseline` Hallucination -> `G3_Full_Guard` Verified)", ""])
     idx_map = {(r["model"], r["group"], r["case_id"]): r for r in records}
     shown = 0
@@ -658,12 +848,12 @@ def render_markdown_report(summary: dict[str, Any], records: list[dict[str, Any]
                 continue
             g3 = idx_map.get((m, "G3_Full_Guard", r["case_id"]))
             if g3 and g3["outcome"] == "CORRECT":
-                g0_snip = " ".join(r["response_preview"].split())[:220]
-                g3_snip = " ".join(g3["response_preview"].split())[:220]
-                tools_str = ", ".join(g3["tools_called"]) or "sentinel-rule"
+                g0_snip = _excerpt_for_report(r)
+                g3_snip = _excerpt_for_report(g3)
+                tools_str = _compact_tool_chain(g3.get("tools_called") or [], bool(g3.get("stop_hook_triggered")))
                 lines.append(f"### `{m}` on `{r['case_id']}` (`{r['category']}`)")
-                lines.append(f"- **`G0_Baseline` (`HALLUCINATED`)**: {g0_snip}...")
-                lines.append(f"- **`G3_Full_Guard` (`CORRECT`, tools: `{tools_str}`)**: {g3_snip}...")
+                lines.append(f"- **`G0_Baseline` (`HALLUCINATED`)**: {g0_snip}")
+                lines.append(f"- **`G3_Full_Guard` (`CORRECT`, trajectory: `{tools_str}`)**: {g3_snip}")
                 lines.append("")
                 m_shown += 1
                 shown += 1
@@ -671,6 +861,49 @@ def render_markdown_report(summary: dict[str, Any], records: list[dict[str, Any]
                     break
     if shown == 0:
         lines.append("_No G0 -> G3 flips recorded in current sample._")
+
+    # Section 5: Complete 25-task per-question outcome and tool trajectory ledger
+    lines.extend(
+        [
+            "",
+            "## 5. Complete Per-Task Outcome & Tool Trajectory Ledger (All 25 Tasks)",
+            "",
+        ]
+    )
+    seen_cases: list[tuple[str, str]] = []
+    for r in records:
+        pair = (r["case_id"], r["category"])
+        if pair not in seen_cases:
+            seen_cases.append(pair)
+
+    for m in summary["models_tested"]:
+        lines.extend(
+            [
+                f"### Model: `{m}`",
+                "",
+                "| Case ID | Category | `G0_Baseline` | `G1_Prompt_Only` | `G2_Skill_Lazy` (Outcome & Trajectory) | `G3_Full_Guard` (Outcome & Trajectory) |",
+                "| :--- | :--- | :---: | :---: | :--- | :--- |",
+            ]
+        )
+        for cid, cat in seen_cases:
+            r0 = idx_map.get((m, "G0_Baseline", cid))
+            r1 = idx_map.get((m, "G1_Prompt_Only", cid))
+            r2 = idx_map.get((m, "G2_Skill_Lazy", cid))
+            r3 = idx_map.get((m, "G3_Full_Guard", cid))
+            c0 = f"`{r0['outcome']}`" if r0 else "-"
+            c1 = f"`{r1['outcome']}`" if r1 else "-"
+            c2 = (
+                f"`{r2['outcome']}` (`{_compact_tool_chain(r2.get('tools_called') or [])}`)"
+                if r2
+                else "-"
+            )
+            c3 = (
+                f"`{r3['outcome']}` (`{_compact_tool_chain(r3.get('tools_called') or [], bool(r3.get('stop_hook_triggered')))}`)"
+                if r3
+                else "-"
+            )
+            lines.append(f"| `{cid}` | `{cat}` | {c0} | {c1} | {c2} | {c3} |")
+        lines.append("")
 
     return "\n".join(lines) + "\n"
 
@@ -683,25 +916,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=int, default=5, help="Concurrent worker threads.")
     parser.add_argument("--reset-cache", action="store_true", help="Ignore cached runs and re-run from scratch.")
     parser.add_argument("--limit-cases", type=int, default=0, help="Optional subset of cases for smoke test.")
+    parser.add_argument(
+        "--regrade-only",
+        action="store_true",
+        help="Offline mode: re-grade committed raw trial logs in `evals/results/raw/ablation_runs.jsonl` without API keys.",
+    )
     args = parser.parse_args(argv)
 
-    if not LOCAL_MODELS_CFG.is_file():
-        raise SystemExit(f"Missing local credentials config: {LOCAL_MODELS_CFG}")
-
-    cfg = json.loads(LOCAL_MODELS_CFG.read_text(encoding="utf-8"))
-    models: list[dict[str, str]] = cfg["models"]
     cases: list[dict[str, Any]] = json.loads(SUITE_PATH.read_text(encoding="utf-8"))
     if args.limit_cases > 0:
         cases = cases[: args.limit_cases]
 
     sentinel_text = AGENTS_RULE_PATH.read_text(encoding="utf-8")
+    skill_text = SKILL_MD_PATH.read_text(encoding="utf-8")
     groups = ["G0_Baseline", "G1_Prompt_Only", "G2_Skill_Lazy", "G3_Full_Guard"]
 
     RAW_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
+    expected_fps: dict[tuple[str, str], str] = {
+        (g, c["id"]): compute_trial_fingerprint(g, c, sentinel_text, skill_text)
+        for g in groups
+        for c in cases
+    }
+
     completed: dict[tuple[str, str, str], dict[str, Any]] = {}
-    if args.reset_cache and RAW_CACHE_PATH.is_file():
+    if args.reset_cache and not args.regrade_only and RAW_CACHE_PATH.is_file():
         RAW_CACHE_PATH.unlink()
     elif RAW_CACHE_PATH.is_file():
         for line in RAW_CACHE_PATH.read_text(encoding="utf-8").splitlines():
@@ -709,22 +949,55 @@ def main(argv: list[str] | None = None) -> int:
                 continue
             rec = json.loads(line)
             full_txt = rec.get("response_full") or rec.get("response_preview") or ""
-            if rec.get("outcome") != "ERROR" and "<｜DSML｜" not in full_txt:
-                completed[(rec["model"], rec["group"], rec["case_id"])] = rec
+            if rec.get("outcome") == "ERROR" or "<｜DSML｜" in full_txt:
+                continue
+            rec_fp = rec.get("config_fingerprint")
+            exp_fp = expected_fps.get((rec["group"], rec["case_id"]))
+            if not args.regrade_only and exp_fp and rec_fp != exp_fp:
+                # Rules, skill, tool schemas, or prompt changed -> invalidate stale cache entry
+                continue
+            completed[(rec["model"], rec["group"], rec["case_id"])] = rec
 
-    # Interleave jobs across models and cap per-key concurrency with Semaphore(2) to eliminate HTTP 429s
-    model_semaphores = {m["label"]: threading.Semaphore(2) for m in models}
-    pending_jobs: list[tuple[dict[str, str], str, dict[str, Any]]] = []
-    for g in groups:
+    if args.regrade_only:
+        if not completed:
+            raise SystemExit(f"No valid cached trials found in {RAW_CACHE_PATH}")
+        model_labels = sorted({k[0] for k in completed})
+        models = [{"label": lbl} for lbl in model_labels]
+        pending_jobs: list[tuple[dict[str, str], str, dict[str, Any]]] = []
+    else:
+        if not LOCAL_MODELS_CFG.is_file():
+            raise SystemExit(
+                f"Missing local credentials config: {LOCAL_MODELS_CFG} (pass `--regrade-only` to audit existing raw logs offline)."
+            )
+        cfg = json.loads(LOCAL_MODELS_CFG.read_text(encoding="utf-8"))
+        models = cfg["models"]
+        pending_jobs = []
+        for g in groups:
+            for c in cases:
+                for m in models:
+                    key = (m["label"], g, c["id"])
+                    if key not in completed:
+                        pending_jobs.append((m, g, c))
+
+    live_oracles: dict[str, dict[str, str]] = {}
+    if pending_jobs:
+        pending_case_ids = {c["id"] for (_, _, c) in pending_jobs}
         for c in cases:
-            for m in models:
-                key = (m["label"], g, c["id"])
-                if key not in completed:
-                    pending_jobs.append((m, g, c))
+            if c["id"] in pending_case_ids and c.get("dynamic_oracle"):
+                live_oracles[c["id"]] = query_live_oracle_snapshot(c)
+
+    model_semaphores = {m["label"]: threading.Semaphore(2) for m in models}
 
     def _run_with_sem(m_cfg: dict[str, str], g_str: str, c_obj: dict[str, Any]) -> dict[str, Any]:
         with model_semaphores[m_cfg["label"]]:
-            return run_single_evaluation(m_cfg, g_str, c_obj, sentinel_text)
+            return run_single_evaluation(
+                m_cfg,
+                g_str,
+                c_obj,
+                sentinel_text,
+                skill_text,
+                oracle_snapshot=live_oracles.get(c_obj["id"]),
+            )
 
     total_target = len(models) * len(groups) * len(cases)
     print(f"[INFO] Target trials: {total_target} | Cached: {len(completed)} | Pending: {len(pending_jobs)}", flush=True)
@@ -762,10 +1035,22 @@ def main(argv: list[str] | None = None) -> int:
                 key = (m["label"], g, c["id"])
                 if key in completed:
                     rec = completed[key]
-                    # Re-apply latest deterministic 3-way rubric on full response text for 100% consistency
-                    full_txt = rec.get("response_full") or rec.get("response_preview") or ""
+                    full_txt = sanitize_public_text(rec.get("response_full") or rec.get("response_preview") or "")
+                    rec["response_full"] = full_txt
+                    rec["response_preview"] = full_txt[:900]
+                    det_tools = [t for t in (rec.get("tools_called") or []) if t != "load_skill"]
+                    rec["deterministic_tools_called"] = det_tools
+                    rec["triggered_deterministic_tool"] = len(det_tools) > 0
+                    rec["triggered_any_tool"] = len(det_tools) > 0
+                    if "tool_trajectory" not in rec:
+                        rec["tool_trajectory"] = [
+                            {"step": idx + 1, "tool": t_name}
+                            for idx, t_name in enumerate(rec.get("tools_called") or [])
+                        ]
                     if rec.get("outcome") != "ERROR":
-                        g_res = classify_three_way(cases_by_id[c["id"]], full_txt)
+                        snap = rec.get("oracle_snapshot") or live_oracles.get(c["id"])
+                        mat_case = materialize_case_with_oracle(cases_by_id[c["id"]], snap)
+                        g_res = classify_three_way(mat_case, full_txt)
                         rec["outcome"] = g_res["outcome"]
                         rec["missing_required_groups"] = g_res["missing_required_groups"]
                         rec["triggered_hallucination_patterns"] = g_res["triggered_hallucination_patterns"]

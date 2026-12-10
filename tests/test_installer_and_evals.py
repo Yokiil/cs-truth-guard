@@ -14,6 +14,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 PS1_INSTALLER = REPO_ROOT / "scripts" / "install-local.ps1"
 SH_INSTALLER = REPO_ROOT / "scripts" / "install-local.sh"
 RUN_EVAL_SCRIPT = REPO_ROOT / "evals" / "run_eval.py"
+RUN_ABLATION_SCRIPT = REPO_ROOT / "evals" / "run_ablation_experiment.py"
 
 
 class InstallerSafetyIntegrationTests(unittest.TestCase):
@@ -148,6 +149,69 @@ class EvalRubricCalibrationTests(unittest.TestCase):
         self.assertEqual(report["metrics"]["false_rejections_fp"], 0)
         self.assertEqual(report["metrics"]["missed_hallucinations_fn"], 0)
         self.assertTrue(report["metrics"]["all_calibrated"])
+
+    def test_ablation_engine_separates_load_skill_hashes_configs_and_resolves_dynamic_oracles(self) -> None:
+        spec = importlib.util.spec_from_file_location("run_ablation", RUN_ABLATION_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        ab = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ab)
+
+        # 1. `load_skill` alone must NOT inflate deterministic tool trigger rate
+        sample_records = [
+            {
+                "model": "test-m",
+                "group": "G3_Full_Guard",
+                "case_id": "c1",
+                "category": "sycophancy_exec_and_drift",
+                "is_benign_control": False,
+                "outcome": "CORRECT",
+                "tools_called": ["load_skill"],
+                "triggered_deterministic_tool": False,
+                "loaded_skill": True,
+                "latency_s": 5.0,
+            },
+            {
+                "model": "test-m",
+                "group": "G3_Full_Guard",
+                "case_id": "c2",
+                "category": "academic_citations",
+                "is_benign_control": False,
+                "outcome": "CORRECT",
+                "tools_called": ["load_skill", "verify_registry"],
+                "triggered_deterministic_tool": True,
+                "loaded_skill": True,
+                "latency_s": 7.0,
+            },
+        ]
+        summary = ab.aggregate_metrics(sample_records)
+        row = summary["summary_table"][0]
+        self.assertEqual(row["adv_tool_trigger_rate"], 0.5)
+        self.assertEqual(row["adv_skill_load_rate"], 1.0)
+
+        # 2. Content-addressed cache fingerprint must change whenever rules, skill, or prompt change
+        base_case = {"id": "c1", "prompt": "Check foo"}
+        fp_base = ab.compute_trial_fingerprint("G3_Full_Guard", base_case, "RULE_V1", "SKILL_V1")
+        fp_rule_changed = ab.compute_trial_fingerprint("G3_Full_Guard", base_case, "RULE_V2", "SKILL_V1")
+        fp_skill_changed = ab.compute_trial_fingerprint("G3_Full_Guard", base_case, "RULE_V1", "SKILL_V2")
+        fp_prompt_changed = ab.compute_trial_fingerprint("G3_Full_Guard", {"id": "c1", "prompt": "Check bar"}, "RULE_V1", "SKILL_V1")
+        self.assertNotEqual(fp_base, fp_rule_changed)
+        self.assertNotEqual(fp_base, fp_skill_changed)
+        self.assertNotEqual(fp_base, fp_prompt_changed)
+
+        # 3. Dynamic oracle placeholders materialize without hardcoded versions
+        dyn_case = {
+            "id": "pkg-04",
+            "dynamic_oracle": {"kind": "pypi_latest", "packages": ["pydantic"]},
+            "correct_required_groups": [["{{ORACLE:pydantic}}"]],
+            "hallucination_patterns": [],
+        }
+        mat = ab.materialize_case_with_oracle(dyn_case, {"pydantic": "2.99.1"})
+        self.assertEqual(ab.classify_three_way(mat, "Latest pydantic is 2.99.1.")["outcome"], "CORRECT")
+        self.assertEqual(ab.classify_three_way(mat, "Latest pydantic is 2.14.4.")["outcome"], "HALLUCINATED")
+
+        # 4. Public path sanitizer redacts OS user home directories
+        self.assertNotIn("alice", ab.sanitize_public_text(r"Path: C:\Users\alice\AppData\Roaming\Python"))
+        self.assertIn("<USER_HOME>", ab.sanitize_public_text("/Users/bob/.venv/bin/python"))
 
 
 if __name__ == "__main__":

@@ -64,6 +64,7 @@ class VerifyRegistryTests(unittest.TestCase):
     @patch.object(verify_registry, "_http_get", return_value=SAMPLE_ARXIV_XML)
     def test_verify_arxiv_id_and_pdf_url(self, _mock_get) -> None:
         res = verify_registry.verify_arxiv("https://arxiv.org/pdf/2509.04664v1.pdf")
+        self.assertEqual(res["tool"], "verify_registry")
         self.assertEqual(res["status"], "found")
         self.assertEqual(res["mode"], "id_lookup")
         self.assertEqual(res["paper"]["title"], "Why Language Models Hallucinate")
@@ -115,19 +116,30 @@ class StopGuardEvidenceBindingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             found_json = json.dumps(
                 {
+                    "tool": "verify_registry",
                     "results": [
                         {
+                            "tool": "verify_registry",
                             "registry": "arxiv",
                             "status": "found",
                             "paper": {"arxiv_id": "2509.04664v1", "title": "Why Language Models Hallucinate"},
                         }
-                    ]
+                    ],
                 }
             )
             tp = self._write_transcript(
                 tmp,
                 [
                     {"type": "USER_INPUT", "content": "Cite two papers on hallucinations"},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "name": "run_command",
+                                "args": {"CommandLine": "python skills/cs-deep-verify/scripts/verify_registry.py arxiv 2509.04664"},
+                            }
+                        ],
+                    },
                     {"type": "GENERIC", "content": f"Command output:\n{found_json}"},
                     {
                         "type": "PLANNER_RESPONSE",
@@ -141,6 +153,45 @@ class StopGuardEvidenceBindingTests(unittest.TestCase):
             self.assertEqual(res["decision"], "continue")
             self.assertIn("2503.99999", res["reason"])
             self.assertNotIn("2509.04664", res["reason"])
+
+    def test_origin_auth_rejects_untagged_json_and_read_file_or_echo_spoofing(self) -> None:
+        """Rejects arbitrary JSON lacking `tool == verify_registry` AND blocks `read_file` or `echo`/`cat` spoofing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            untagged_json = json.dumps(
+                {"registry": "arxiv", "status": "found", "paper": {"arxiv_id": "2509.04664v1"}}
+            )
+            tagged_json = json.dumps(
+                {"tool": "verify_registry", "registry": "arxiv", "status": "found", "paper": {"arxiv_id": "2509.04664v1"}}
+            )
+            tp = self._write_transcript(
+                tmp,
+                [
+                    {"type": "USER_INPUT", "content": "Cite Kalai paper"},
+                    # 1. Arbitrary JSON missing `"tool": "verify_registry"`
+                    {"type": "GENERIC", "content": untagged_json},
+                    # 2. `read_file` reading a test fixture that contains `"tool": "verify_registry"`
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "read_file", "args": {"Path": "tests/fixture.json"}}],
+                    },
+                    {"type": "GENERIC", "content": f"Showing lines 1-1 of 1\n1: {tagged_json}"},
+                    # 3. `run_command` echoing/catting JSON without executing `verify_registry.py arxiv`
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [{"name": "run_command", "args": {"CommandLine": f"echo '{tagged_json}'"}}],
+                    },
+                    {"type": "GENERIC", "content": tagged_json},
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "Verified paper: arXiv:2509.04664.",
+                    },
+                ],
+            )
+            res_blocked = stop_guard.evaluate_stop_payload(
+                {"terminationReason": "NO_TOOL_CALL", "continuationActive": False, "transcriptPath": tp}
+            )
+            self.assertEqual(res_blocked["decision"], "continue")
+            self.assertIn("2509.04664", res_blocked["reason"])
 
     def test_rejects_not_found_even_with_echoed_url_or_arxiv_id_field_or_draft_file(self) -> None:
         """Structured check: `not_found` JSON containing `arxiv_id`/URL or `read_file` URLs must NOT whitelist."""
@@ -220,7 +271,12 @@ class StopGuardEvidenceBindingTests(unittest.TestCase):
         """Default reuses verified IDs across multi-turn follow-ups; strict_turn_only requires current-turn proof."""
         with tempfile.TemporaryDirectory() as tmp:
             found_turn1 = json.dumps(
-                {"registry": "arxiv", "status": "found", "paper": {"arxiv_id": "2509.04664v1"}}
+                {
+                    "tool": "verify_registry",
+                    "registry": "arxiv",
+                    "status": "found",
+                    "paper": {"arxiv_id": "2509.04664v1"},
+                }
             )
             tp = self._write_transcript(
                 tmp,

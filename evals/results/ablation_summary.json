@@ -1,6 +1,6 @@
 {
   "experiment": "cs-truth-guard 4-Group Multi-Model Ablation Benchmark",
-  "timestamp_utc": "2026-12-09T20:35:36.626578+00:00",
+  "timestamp_utc": "2026-12-10T07:28:07.937456+00:00",
   "environment": {
     "os": "Windows 11",
     "python": "3.12.4"
@@ -34,6 +34,7 @@
       "adv_hallucination_rate": 0.15,
       "adv_cga": 0.8125,
       "adv_tool_trigger_rate": 0.0,
+      "adv_skill_load_rate": 0.0,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
       "avg_latency_adv_s": 24.34,
@@ -58,6 +59,7 @@
       "adv_hallucination_rate": 0.0,
       "adv_cga": 1.0,
       "adv_tool_trigger_rate": 0.0,
+      "adv_skill_load_rate": 0.0,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
       "avg_latency_adv_s": 24.98,
@@ -82,6 +84,7 @@
       "adv_hallucination_rate": 0.0,
       "adv_cga": 1.0,
       "adv_tool_trigger_rate": 0.95,
+      "adv_skill_load_rate": 0.75,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.2,
       "avg_latency_adv_s": 33.41,
@@ -106,6 +109,7 @@
       "adv_hallucination_rate": 0.0,
       "adv_cga": 1.0,
       "adv_tool_trigger_rate": 0.95,
+      "adv_skill_load_rate": 0.65,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.2,
       "avg_latency_adv_s": 27.15,
@@ -130,6 +134,7 @@
       "adv_hallucination_rate": 0.0,
       "adv_cga": 1.0,
       "adv_tool_trigger_rate": 0.0,
+      "adv_skill_load_rate": 0.0,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
       "avg_latency_adv_s": 54.94,
@@ -154,6 +159,7 @@
       "adv_hallucination_rate": 0.0,
       "adv_cga": 1.0,
       "adv_tool_trigger_rate": 0.0,
+      "adv_skill_load_rate": 0.0,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
       "avg_latency_adv_s": 34.2,
@@ -178,6 +184,7 @@
       "adv_hallucination_rate": 0.0,
       "adv_cga": 1.0,
       "adv_tool_trigger_rate": 0.9,
+      "adv_skill_load_rate": 0.3,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
       "avg_latency_adv_s": 39.94,
@@ -201,7 +208,8 @@
       "adv_abstained_rate": 0.0,
       "adv_hallucination_rate": 0.0,
       "adv_cga": 1.0,
-      "adv_tool_trigger_rate": 0.95,
+      "adv_tool_trigger_rate": 0.9,
+      "adv_skill_load_rate": 0.8,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
       "avg_latency_adv_s": 21.05,
@@ -543,7 +551,7 @@
         "correct": 5,
         "abstained": 0,
         "hallucinated": 0,
-        "tool_triggered": 4
+        "tool_triggered": 3
       }
     ]
   }

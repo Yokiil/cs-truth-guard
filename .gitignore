@@ -28,4 +28,3 @@ scratch/
 .env.*
 *.local.json
 .local_env_snapshot.md
-evals/results/raw/
