@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -97,7 +99,7 @@ function createMockCordisContext() {
   };
 }
 
-test('DSH Cordis plugin v0.6.0 registers 6 engineering tools, skill, /truth command, sentinel prompt, and disposes cleanly', async () => {
+test('DSH Cordis plugin v0.6.1 registers 6 engineering tools, skill, /truth command, sentinel prompt, and disposes cleanly', async () => {
   const mock = createMockCordisContext();
   assert.equal(plugin.name, 'cs-truth-guard');
   plugin.apply(mock.ctx, {});
@@ -121,7 +123,7 @@ test('DSH Cordis plugin v0.6.0 registers 6 engineering tools, skill, /truth comm
   const statusReply = await mock.registeredCommands.get('truth').handler({ rawInput: 'status' });
   assert.equal(statusReply.kind, 'success');
   const statusObj = JSON.parse(statusReply.text);
-  assert.equal(statusObj.version, '0.6.0');
+  assert.equal(statusObj.version, '0.6.1');
   assert.equal(statusObj.tools.length, 6);
 
   const projReply = await mock.registeredCommands.get('truth').handler({ rawInput: `project ${REPO_ROOT}` });
@@ -164,7 +166,31 @@ test('DSH Cordis plugin v0.6.0 registers 6 engineering tools, skill, /truth comm
   assert.equal(ssrfRes.tool, 'verify_registry');
   assert.equal(ssrfRes.results[0].status, 'blocked_or_invalid');
 
-  // 6. Clean unload
+  // 6. Active workspace `cwd` & local `.venv` Python resolution test
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ws-test-'));
+  try {
+    fs.writeFileSync(path.join(tmpWs, 'local_helper_mod.py'), 'def run_job(task_id: str, retries: int = 3): return task_id\n', 'utf8');
+    // Verify `execution.cwd` routes `truth_inspect_python` to the caller's workspace rather than plugin root
+    const astInWs = await mock.registeredTools.get('truth_inspect_python').execute(
+      { ast_file: 'local_helper_mod.py' },
+      { cwd: tmpWs },
+    );
+    assert.equal(astInWs.ast_inspections[0].status, 'parsed_statically');
+    assert.equal(astInWs.ast_inspections[0].symbols[0].name, 'run_job');
+
+    // Verify local `.venv` Python executable discovery prefers workspace `.venv` when present
+    const fakeVenvBin = process.platform === 'win32'
+      ? path.join(tmpWs, '.venv', 'Scripts', 'python.exe')
+      : path.join(tmpWs, '.venv', 'bin', 'python');
+    fs.mkdirSync(path.dirname(fakeVenvBin), { recursive: true });
+    fs.writeFileSync(fakeVenvBin, '');
+    assert.equal(plugin.resolvePythonForWorkspace('/global/python', tmpWs, false), fakeVenvBin);
+    assert.equal(plugin.resolvePythonForWorkspace('/explicit/python', tmpWs, true), '/explicit/python');
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+
+  // 7. Clean unload
   mock.ctx.disposeAll();
   assert.equal(mock.registeredTools.size, 0);
   assert.equal(mock.registeredSkills.size, 0);

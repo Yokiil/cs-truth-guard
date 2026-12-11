@@ -1,6 +1,6 @@
 {
   "experiment": "cs-truth-guard 4-Group Multi-Model Ablation Benchmark",
-  "timestamp_utc": "2026-12-10T10:08:32.905726+00:00",
+  "timestamp_utc": "2026-12-11T17:32:25.494298+00:00",
   "environment": {
     "os": "Windows 11",
     "python": "3.12.4"

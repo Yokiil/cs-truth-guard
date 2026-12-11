@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Workspace & project manifest, script, dependency, and file-path verifier (v0.6.0).
+"""Workspace & project manifest, script, dependency, and file-path verifier (v0.6.1).
 
 Grounds coding agents in the ACTUAL current repository so generated commands, imports,
 and file references match the project's declared tech stack rather than generic defaults:
@@ -73,7 +73,11 @@ PKG_RUN_SCRIPT_RE = re.compile(
     r"\b(?P<pm>npm|pnpm|yarn|bun)\s+run\s+(?P<script>[A-Za-z0-9_:\-\.]+)\b"
 )
 BACKTICK_REL_PATH_RE = re.compile(
-    r"`(?P<path>[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+)`"
+    r"`(?P<path>[A-Za-z0-9_.\-]+(?:/[A-Za-z0-9_.\-]+)+/?)`"
+)
+FILE_EXTENSION_RE = re.compile(r"\.[A-Za-z][A-Za-z0-9]{0,9}$")
+EXTENSIONLESS_PROJECT_FILES = frozenset(
+    {"Makefile", "Dockerfile", "Containerfile", "Procfile", "Justfile", "Vagrantfile", "LICENSE"}
 )
 NEW_FILE_CONTEXT_RE = re.compile(
     r"(?:新建|新增|创建|添加|生成|写入|create|add|new\s+file|write)\s*[^\n`]{0,24}$",
@@ -139,6 +143,9 @@ def _fallback_parse_toml_sections(text: str) -> dict[str, Any]:
                 multiline_key = k
             elif v.startswith("[") and v.endswith("]"):
                 sec[k] = [m.group(1) for m in re.finditer(r"""['"]([^'"]+)['"]""", v)]
+            elif v.startswith("{") and v.endswith("}"):
+                ver_m = re.search(r"""version\s*=\s*['"]([^'"]+)['"]""", v)
+                sec[k] = {"version": ver_m.group(1)} if ver_m else {"version": "*"}
             else:
                 sec[k] = v.strip("\"'")
     return data
@@ -394,8 +401,8 @@ def verify_project_claims(
             return {"path": rel_str, "exists": False}
         try:
             candidate = (root / clean_no_anchor).resolve()
-            inside = candidate == root or str(candidate).startswith(str(root) + ("\\" if "\\" in str(root) else "/"))
-        except OSError:
+            inside = candidate.is_relative_to(root)
+        except (OSError, ValueError):
             inside = False
             candidate = root / "__invalid__"
 
@@ -519,6 +526,15 @@ def verify_project_claims(
             rel_p = m.group("path")
             first_seg = rel_p.split("/", 1)[0]
             if first_seg not in existing_top_dirs:
+                continue
+            last_seg = rel_p.rstrip("/").rsplit("/", 1)[-1]
+            is_file_or_explicit_dir = (
+                rel_p.endswith("/")
+                or last_seg in EXTENSIONLESS_PROJECT_FILES
+                or bool(FILE_EXTENSION_RE.search(last_seg))
+            )
+            if not is_file_or_explicit_dir:
+                # Ignore extensionless URI/API routes such as `api/v1/users` or `api/v2.0`
                 continue
             prefix = draft_text[max(0, m.start() - 32) : m.start()]
             if NEW_FILE_CONTEXT_RE.search(prefix) or NEGATION_CONTEXT_RE.search(prefix):

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml)
 
-> **Practical Anti-Hallucination & Engineering Verification Toolchain for Software Development and AI/CS Projects (`v0.6.0`).**  
+> **Practical Anti-Hallucination & Engineering Verification Toolchain for Software Development and AI/CS Projects (`v0.6.1`).**  
 > Native plugin for **DeepSeek Harness (`DSH`)** and **Google Antigravity**, plus full compatibility with **Claude Code**, **Cursor**, and `SKILL.md`.
 
 日常用大模型写计算机工程项目时，真正拖慢开发进度的往往不是理论概念，而是 **4 类高频“工程翻车幻觉”**：
@@ -37,7 +37,7 @@
 
 ---
 
-## Architecture (`v0.6.0` 工程核验闭环)
+## Architecture (`v0.6.1` 工程核验闭环)
 
 ```mermaid
 flowchart TD
@@ -65,10 +65,10 @@ flowchart TD
 ```text
 cs-truth-guard/
 ├── .github/workflows/ci.yml                 # Windows / Ubuntu / macOS 多版本 Python + Node DSH 持续集成
-├── package.json                             # DeepSeek Harness (DSH) 原生 Cordis 插件清单 (v0.6.0)
+├── package.json                             # DeepSeek Harness (DSH) 原生 Cordis 插件清单 (v0.6.1)
 ├── cordis.patch.yml                         # DSH Profile Bundle 注入声明
 ├── dsh/index.js                             # DSH 原生插件入口 (注册 6 个 truth_* 工程核验工具、Skill、哨兵与 /truth 命令)
-├── plugin.json                              # Google Antigravity 原生插件清单 (v0.6.0)
+├── plugin.json                              # Google Antigravity 原生插件清单 (v0.6.1)
 ├── hooks.json                               # 可选 Stop 工程交付门禁配置 (默认 enabled: false)
 ├── rules/AGENTS.md                          # [Layer 1] 常驻工程分级哨兵与危险词自停规则
 ├── skills/cs-deep-verify/
@@ -128,8 +128,8 @@ macOS / Linux：`./scripts/install-local.sh link`
 ```bash
 npx skills add Yokiil/cs-truth-guard --skill cs-deep-verify
 
-# 生产或团队环境建议锁定 Release Tag (如 v0.6.0) 部署：
-git clone --branch v0.6.0 --depth 1 https://github.com/Yokiil/cs-truth-guard.git
+# 生产或团队环境建议锁定 Release Tag (如 v0.6.1) 部署：
+git clone --branch v0.6.1 --depth 1 https://github.com/Yokiil/cs-truth-guard.git
 ```
 
 ---

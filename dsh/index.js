@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN_ID = 'cs-truth-guard';
-const PLUGIN_VERSION = '0.6.0';
+const PLUGIN_VERSION = '0.6.1';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
 const SCRIPTS_DIR = path.join(REPO_ROOT, 'skills', 'cs-deep-verify', 'scripts');
@@ -49,6 +49,68 @@ function textRender(_args, value) {
   return [{ type: 'text', text: JSON.stringify(value, null, 2) }];
 }
 
+function extractDirFromService(wdService, agent) {
+  if (!wdService) return '';
+  if (typeof wdService === 'string') return wdService;
+  if (typeof wdService.for === 'function' && agent) {
+    const sub = wdService.for(agent);
+    if (typeof sub === 'string' && sub.trim()) return sub.trim();
+    if (typeof sub?.cwd === 'string' && sub.cwd.trim()) return sub.cwd.trim();
+  }
+  if (typeof wdService.get === 'function') {
+    try {
+      const val = wdService.get(agent);
+      if (typeof val === 'string' && val.trim()) return val.trim();
+      if (typeof val?.cwd === 'string' && val.cwd.trim()) return val.cwd.trim();
+    } catch { /* fallback */ }
+  }
+  if (typeof wdService.cwd === 'string' && wdService.cwd.trim()) return wdService.cwd.trim();
+  if (typeof wdService.path === 'string' && wdService.path.trim()) return wdService.path.trim();
+  return '';
+}
+
+export function resolveActiveWorkspaceDir(ctx, execution, explicitDir) {
+  if (typeof explicitDir === 'string' && explicitDir.trim()) {
+    return path.resolve(explicitDir.trim());
+  }
+  const candidates = [
+    execution?.cwd,
+    execution?.agent?.cwd,
+    extractDirFromService(execution?.agent?.ctx?.get?.('workingDirectory') ?? execution?.agent?.ctx?.workingDirectory, execution?.agent),
+    extractDirFromService(ctx?.get?.('workingDirectory') ?? ctx?.workingDirectory, execution?.agent),
+    process.cwd(),
+  ];
+  for (const cand of candidates) {
+    if (typeof cand === 'string' && cand.trim() && fs.existsSync(cand.trim())) {
+      return path.resolve(cand.trim());
+    }
+  }
+  return process.cwd();
+}
+
+export function resolvePythonForWorkspace(basePythonExe, workspaceDir, hasExplicitPythonOverride = false) {
+  if (hasExplicitPythonOverride || !workspaceDir) return basePythonExe;
+  const roots = [workspaceDir, path.dirname(workspaceDir)];
+  const relCandidates = process.platform === 'win32'
+    ? [
+        path.join('.venv', 'Scripts', 'python.exe'),
+        path.join('venv', 'Scripts', 'python.exe'),
+        path.join('.conda', 'python.exe'),
+      ]
+    : [
+        path.join('.venv', 'bin', 'python'),
+        path.join('.venv', 'bin', 'python3'),
+        path.join('venv', 'bin', 'python'),
+        path.join('.conda', 'bin', 'python'),
+      ];
+  for (const root of roots) {
+    for (const rel of relCandidates) {
+      const full = path.join(root, rel);
+      if (fs.existsSync(full)) return full;
+    }
+  }
+  return basePythonExe;
+}
 function resolvePythonExecutable(configuredPython) {
   if (typeof configuredPython === 'string' && configuredPython.trim()) {
     return configuredPython.trim();
@@ -182,8 +244,14 @@ function loadSentinelInstructions() {
   return `${base}\n${DSH_TOOL_ROUTING_ADDENDUM}`.trim();
 }
 
-export function defineTruthGuardTools(cfg) {
-  const { pythonExe, timeoutMs } = cfg;
+export function defineTruthGuardTools(cfg, ctx) {
+  const { pythonExe, hasExplicitPython, timeoutMs } = cfg;
+
+  const runtimeFor = (execution, explicitDir) => {
+    const wsDir = resolveActiveWorkspaceDir(ctx, execution, explicitDir);
+    const pyExe = resolvePythonForWorkspace(pythonExe, wsDir, hasExplicitPython);
+    return { wsDir, pyExe };
+  };
 
   return [
     {
@@ -195,7 +263,7 @@ export function defineTruthGuardTools(cfg) {
         properties: {
           project_root: {
             type: 'string',
-            description: 'Workspace root directory (defaults to current working directory `.`).',
+            description: 'Workspace root directory (defaults to active session working directory).',
           },
           summary_only: {
             type: 'boolean',
@@ -225,10 +293,8 @@ export function defineTruthGuardTools(cfg) {
       },
       output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
       async execute(args = {}, execution) {
-        const rootDir = typeof args.project_root === 'string' && args.project_root.trim()
-          ? args.project_root.trim()
-          : process.cwd();
-        const cliArgs = ['--root', rootDir];
+        const { wsDir, pyExe } = runtimeFor(execution, args.project_root);
+        const cliArgs = ['--root', wsDir];
         if (args.summary_only === true) cliArgs.push('--summary-only');
         if (Array.isArray(args.check_paths) && args.check_paths.length > 0) {
           cliArgs.push('--check-paths', ...args.check_paths.map((x) => String(x || '').trim()).filter(Boolean));
@@ -242,34 +308,41 @@ export function defineTruthGuardTools(cfg) {
         if (typeof args.markdown_path === 'string' && args.markdown_path.trim()) {
           cliArgs.push('--markdown', args.markdown_path.trim());
         }
-        return runPythonScript(pythonExe, 'verify_project.py', cliArgs, {
+        return runPythonScript(pyExe, 'verify_project.py', cliArgs, {
           timeoutMs,
           signal: execution?.signal,
-          cwd: rootDir,
+          cwd: wsDir,
         });
       },
     },
     {
       name: 'truth_env_snapshot',
       description:
-        'Collect a fast (<1KB) deterministic snapshot of the local OS, active Python, discovered Conda/.venv environments, core CLI tools, and installed AI/CS package versions.',
+        'Collect a fast (<1KB) deterministic snapshot of the local OS, active workspace Python, discovered Conda/.venv environments, core CLI tools, and installed AI/CS package versions.',
       parameters: {
         type: 'object',
-        properties: {},
+        properties: {
+          cwd: {
+            type: 'string',
+            description: 'Optional workspace directory (defaults to active session working directory).',
+          },
+        },
         additionalProperties: false,
       },
       output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
-      async execute(_args = {}, execution) {
-        return runPythonScript(pythonExe, 'env_snapshot.py', ['--json'], {
+      async execute(args = {}, execution) {
+        const { wsDir, pyExe } = runtimeFor(execution, args.cwd);
+        return runPythonScript(pyExe, 'env_snapshot.py', ['--json'], {
           timeoutMs,
           signal: execution?.signal,
+          cwd: wsDir,
         });
       },
     },
     {
       name: 'truth_inspect_python',
       description:
-        'Deterministically inspect local Python environment versions (`env_overview: true`), CWD-isolated module/class/function signatures & real attributes (`symbol`), or zero-execution pure AST symbols of an untrusted `.py` file (`ast_file`).',
+        'Deterministically inspect the active workspace Python environment (`env_overview: true`), CWD-isolated module/class/function signatures & real attributes (`symbol`), or zero-execution pure AST symbols of an untrusted `.py` file (`ast_file`). Automatically prefers the active project `.venv` if present.',
       parameters: {
         type: 'object',
         properties: {
@@ -289,11 +362,16 @@ export function defineTruthGuardTools(cfg) {
             type: 'boolean',
             description: 'Allow importing modules from current working directory (default false for CWD isolation safety).',
           },
+          cwd: {
+            type: 'string',
+            description: 'Optional subproject directory (defaults to active session working directory).',
+          },
         },
         additionalProperties: false,
       },
       output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
       async execute(args = {}, execution) {
+        const { wsDir, pyExe } = runtimeFor(execution, args.cwd);
         const cliArgs = [];
         if (args.allow_cwd === true) cliArgs.push('--allow-cwd');
         if (typeof args.ast_file === 'string' && args.ast_file.trim()) {
@@ -305,9 +383,10 @@ export function defineTruthGuardTools(cfg) {
             cliArgs.push('--env');
           }
         }
-        return runPythonScript(pythonExe, 'py_inspect.py', cliArgs, {
+        return runPythonScript(pyExe, 'py_inspect.py', cliArgs, {
           timeoutMs,
           signal: execution?.signal,
+          cwd: wsDir,
         });
       },
     },
@@ -334,11 +413,16 @@ export function defineTruthGuardTools(cfg) {
             type: 'boolean',
             description: 'Allow resolving local modules in CWD (trusted repositories only; default false).',
           },
+          cwd: {
+            type: 'string',
+            description: 'Optional subproject directory (defaults to active session working directory).',
+          },
         },
         additionalProperties: false,
       },
       output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
       async execute(args = {}, execution) {
+        const { wsDir, pyExe } = runtimeFor(execution, args.cwd);
         const cliArgs = [];
         if (args.pure_static === true) cliArgs.push('--pure-static');
         if (args.allow_cwd === true) cliArgs.push('--allow-cwd');
@@ -349,9 +433,10 @@ export function defineTruthGuardTools(cfg) {
         } else {
           throw new Error('Provide either `code` (Python snippet string) or `markdown_path`.');
         }
-        return runPythonScript(pythonExe, 'verify_snippet.py', cliArgs, {
+        return runPythonScript(pyExe, 'verify_snippet.py', cliArgs, {
           timeoutMs,
           signal: execution?.signal,
+          cwd: wsDir,
         });
       },
     },
@@ -372,11 +457,13 @@ export function defineTruthGuardTools(cfg) {
       },
       output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
       async execute(args = {}, execution) {
+        const { wsDir, pyExe } = runtimeFor(execution);
         const cmd = typeof args.command === 'string' ? args.command.trim() : '';
         if (!cmd) throw new Error('`command` must be a non-empty string.');
-        return runPythonScript(pythonExe, 'verify_cli_flags.py', [cmd], {
+        return runPythonScript(pyExe, 'verify_cli_flags.py', [cmd], {
           timeoutMs,
           signal: execution?.signal,
+          cwd: wsDir,
         });
       },
     },
@@ -428,13 +515,18 @@ export const name = PLUGIN_ID;
 export const inject = ['tools'];
 
 export function apply(ctx, config = {}) {
+  const hasExplicitPython = Boolean(
+    (typeof config.pythonExe === 'string' && config.pythonExe.trim())
+      || process.env.CS_TRUTH_GUARD_PYTHON?.trim(),
+  );
   const cfg = {
     pythonExe: resolvePythonExecutable(config.pythonExe),
+    hasExplicitPython,
     timeoutMs: Number(config.timeoutMs ?? 25_000),
     injectSentinel: config.injectSentinel !== false,
   };
 
-  const toolDefs = defineTruthGuardTools(cfg);
+  const toolDefs = defineTruthGuardTools(cfg, ctx);
   const toolCatalog = new Map(toolDefs.map((d) => [d.name, d]));
   const disposers = [];
   const fibers = [];

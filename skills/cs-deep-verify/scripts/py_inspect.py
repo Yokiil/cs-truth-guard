@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Python & AI library introspection utility for cs-deep-verify (v0.6.0).
+"""Deterministic Python & AI library introspection utility for cs-deep-verify (v0.6.1).
 
 Capabilities & Security Boundaries:
 - By default, isolates `sys.path` by removing the current working directory (CWD)

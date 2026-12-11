@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Safe local development installer for cs-truth-guard in Antigravity (v0.5.0).
+  Safe local development installer for cs-truth-guard in Antigravity (v0.6.1).
 
 .EXAMPLE
   .\scripts\install-local.ps1 -Action Link

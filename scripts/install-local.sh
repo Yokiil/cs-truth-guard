@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Safe local development installer for macOS / Linux (v0.5.0)
+# Safe local development installer for macOS / Linux (v0.6.1)
 set -euo pipefail
 
 ACTION="status"

@@ -1,7 +1,7 @@
 {
   "name": "cs-truth-guard",
   "displayName": "CS & Engineering Truth Guard",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "repository": "https://github.com/Yokiil/cs-truth-guard",
   "description": "Practical verification toolchain for software engineering & AI projects: workspace manifest/script/path grounding, zero-exec Python snippet & call-kwarg verifier, CLI flag validator, GitHub archive/dead-link/package checks, and code/script Stop gate.",
   "logo": "assets/logo.svg",

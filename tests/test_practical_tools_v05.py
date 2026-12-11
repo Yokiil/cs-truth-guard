@@ -1,4 +1,4 @@
-"""Cross-platform unit tests for v0.5.0 practical tools (P0 & P1):
+"""Cross-platform unit tests for cs-truth-guard (v0.6.1) practical engineering tools:
 - verify_snippet.py (syntax, imports, 1-hop attributes, zero execution, markdown blocks)
 - verify_registry.py (github archived/stale/404, openalex, url SSRF blocks)
 - env_snapshot.py (compact snapshot collection & markdown rendering)
@@ -137,6 +137,8 @@ class VerifyProjectWorkspaceTests(unittest.TestCase):
             root = Path(tmp)
             (root / "src" / "auth").mkdir(parents=True)
             (root / "src" / "auth" / "jwt_helper.ts").write_text("export const x = 1;\n", encoding="utf-8")
+            (root / "api").mkdir()
+            (root / "api" / "server.py").write_text("app = None\n", encoding="utf-8")
             (root / "pnpm-lock.yaml").write_text("lockfileVersion: '9.0'\n", encoding="utf-8")
             (root / "package.json").write_text(
                 json.dumps(
@@ -160,7 +162,11 @@ class VerifyProjectWorkspaceTests(unittest.TestCase):
                 check_paths=["src/auth/jwt_helper.ts", "src/utils/jwt_helper.ts"],
                 check_scripts=["dev", "build:prod"],
                 check_deps=["zod", "yaml", "axios"],
-                draft_text="请先运行 `pnpm run build:prod` 并修改 `src/auth/missing_login.ts`，或新建文件 `src/auth/new_guard.ts`。",
+                draft_text=(
+                    "请请求接口 `api/v1/users` 或 `api/v2.0`，"
+                    "运行 `pnpm run build:prod` 并修改 `src/auth/missing_login.ts` 与 `api/missing_router.py`，"
+                    "或新建文件 `src/auth/new_guard.ts`。"
+                ),
             )
             self.assertFalse(report["valid"])
             self.assertEqual(report["manifest"]["node"]["package_manager"], "pnpm")
@@ -176,6 +182,9 @@ class VerifyProjectWorkspaceTests(unittest.TestCase):
             missing_path_names = {i["path"] for i in missing_paths}
             self.assertIn("src/utils/jwt_helper.ts", missing_path_names)
             self.assertIn("src/auth/missing_login.ts", missing_path_names)
+            self.assertIn("api/missing_router.py", missing_path_names)
+            self.assertNotIn("api/v1/users", missing_path_names)  # REST route without file extension ignored
+            self.assertNotIn("api/v2.0", missing_path_names)      # Numeric version segment ignored
             self.assertNotIn("src/auth/new_guard.ts", missing_path_names)  # exempted by "新建文件"
 
 

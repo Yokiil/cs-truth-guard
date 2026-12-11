@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-candidate-execution Python snippet syntax, import, attribute & call-signature verifier (v0.6.0).
+"""Zero-candidate-execution Python snippet syntax, import, attribute & call-signature verifier (v0.6.1).
 
 Catches common LLM code-generation hallucinations BEFORE handing a script to the user,
 without executing a single line of the candidate snippet:

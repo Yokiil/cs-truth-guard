@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Non-destructive CLI command & PowerShell cmdlet flag verifier (v0.6.0).
+"""Non-destructive CLI command & PowerShell cmdlet flag verifier (v0.6.1).
 
 Catches hallucinated command-line flags (e.g., `git log --only-merged-prs`,
 `pytest --fast-fail`, or invalid PowerShell `-ParameterName`) by comparing flags
