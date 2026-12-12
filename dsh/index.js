@@ -5,24 +5,30 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN_ID = 'cs-truth-guard';
-const PLUGIN_VERSION = '0.6.1';
+const PLUGIN_VERSION = '0.7.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
 const SCRIPTS_DIR = path.join(REPO_ROOT, 'skills', 'cs-deep-verify', 'scripts');
 const SKILL_DIR = path.join(REPO_ROOT, 'skills', 'cs-deep-verify');
 const SKILL_FILE = path.join(SKILL_DIR, 'SKILL.md');
-const SENTINEL_FILE = path.join(REPO_ROOT, 'rules', 'AGENTS.md');
 
-const DSH_TOOL_ROUTING_ADDENDUM = [
+// Compact (<800B) low-latency sentinel: enforces zero-ceremony parallel reads for exploration
+// and single-shot pre-delivery verification only when emitting code/commands/external dependencies.
+const DSH_COMPACT_SENTINEL = [
+  '## CS Truth Guard (Fast-Path)',
+  '1. **Read/Explore Fast-Path**: Local files are ground truth. Skip `cs-deep-verify`, `truth_env_snapshot`, `truth_verify_registry`. Call `truth_verify_project({ repo_map: true })` once, then batch-read 4-6 files per call via `truth_verify_project({ read_files: [...] })` (skip subagents & 1-by-1 `read` loops).',
+  '2. **Single-Shot Pre-Delivery**: Run ONLY 1 matching check before risky output:',
+  '   - Python code/kwargs -> `truth_verify_snippet`',
+  '   - Project scripts/paths/deps -> `truth_verify_project`',
+  '   - CLI flags -> `truth_verify_cli_flags`',
+  '   - External GitHub/PyPI/npm/URLs -> `truth_verify_registry`',
+  '3. Refute false premises; never claim unexecuted code ran; keep exact numbers/inequalities.',
+].join('\n');
+
+const DSH_SKILL_TOOL_NOTE = [
   '',
-  '## DeepSeek Harness (DSH) Native Engineering Verification Tools (`cs-truth-guard`)',
-  'When working on software engineering & CS projects inside DSH, invoke these registered deterministic tools directly instead of guessing:',
-  '- `truth_verify_project`: Ground answers in the current workspace (`package.json` scripts & package manager, `pyproject.toml`/`requirements.txt`/`go.mod`/`Cargo.toml` dependencies, `.env.example` keys, and verify repo-relative file paths or `npm run` scripts exist).',
-  '- `truth_verify_snippet`: Pre-check Python code or Markdown `python` blocks for `SyntaxError`, bad imports, missing attributes, AND hallucinated function/method keyword arguments (`kwargs`) without executing candidate code (`pure_static: true` disables target module imports).',
-  '- `truth_verify_cli_flags`: Non-destructively validate CLI or PowerShell `--flags` against local tool `--help` / `Get-Command` metadata.',
-  '- `truth_inspect_python`: CWD-isolated Python module/class/function signature & attribute introspection (`symbol`, `env_overview`, or `ast_file` zero-exec AST check).',
-  '- `truth_env_snapshot`: Fast `<1KB` local OS, Python, sibling venv/Conda, CLI & installed package version card.',
-  '- `truth_verify_registry`: Check `github` repos (404/archived/stale), `pypi`/`npm` packages (with slopsquatting trust signals), public `url` liveness (SSRF-safe), or optional `arxiv`/`openalex`/`doi` references.',
+  '## DSH Native Single-Shot Tools',
+  'Inside DSH, call the single matching native tool directly (`truth_verify_project`, `truth_verify_snippet`, `truth_verify_cli_flags`, `truth_inspect_python`, `truth_verify_registry`, `truth_env_snapshot`). Do not chain unnecessary discovery tools.',
 ].join('\n');
 
 /** Normalize arbitrary values into strict plain JSON accepted by DSH's tool result validator. */
@@ -220,11 +226,23 @@ function loadBundledSkill() {
   const match = /^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]+)$/.exec(text);
   if (!match) throw new Error('cs-deep-verify SKILL.md requires YAML frontmatter');
   const fields = {};
-  for (const line of match[1].split(/\r?\n/)) {
-    const field = /^(name|description):\s*(.+)$/.exec(line);
-    if (field) {
-      const raw = field[2].trim();
-      fields[field[1]] = (raw.startsWith('"') && raw.endsWith('"')) ? JSON.parse(raw) : raw;
+  const fmLines = match[1].split(/\r?\n/);
+  for (let i = 0; i < fmLines.length; i += 1) {
+    const field = /^(name|description):\s*(.*)$/.exec(fmLines[i]);
+    if (!field) continue;
+    const key = field[1];
+    const raw = field[2].trim();
+    if (raw === '>-' || raw === '>' || raw === '|-' || raw === '|') {
+      const folded = [];
+      while (i + 1 < fmLines.length && /^\s+\S/.test(fmLines[i + 1])) {
+        i += 1;
+        folded.push(fmLines[i].trim());
+      }
+      fields[key] = folded.join(raw.startsWith('|') ? '\n' : ' ').trim();
+    } else if ((raw.startsWith('"') && raw.endsWith('"')) || (raw.startsWith("'") && raw.endsWith("'"))) {
+      fields[key] = raw.slice(1, -1);
+    } else if (raw) {
+      fields[key] = raw;
     }
   }
   const skillName = fields.name || 'cs-deep-verify';
@@ -235,13 +253,20 @@ function loadBundledSkill() {
     path: SKILL_FILE,
     resourceBase: { kind: 'directory', path: SKILL_DIR },
     invocation: { modelInvocable: true, userInvocable: true },
-    content: `${match[2].trim()}\n${DSH_TOOL_ROUTING_ADDENDUM}`,
+    content: `${match[2].trim()}\n${DSH_SKILL_TOOL_NOTE}`,
   };
 }
 
-function loadSentinelInstructions() {
-  const base = fs.existsSync(SENTINEL_FILE) ? fs.readFileSync(SENTINEL_FILE, 'utf8').trim() : '';
-  return `${base}\n${DSH_TOOL_ROUTING_ADDENDUM}`.trim();
+export function isRootDshAgent(ctx, agent) {
+  if (!agent) return false;
+  if (agent.session?.header?.parentSession || agent.owner !== undefined || agent.parentId !== undefined) {
+    return false;
+  }
+  try {
+    const roots = ctx?.get?.('agents')?.roots?.();
+    if (Array.isArray(roots)) return roots.includes(agent);
+  } catch { /* fallback to header check */ }
+  return true;
 }
 
 export function defineTruthGuardTools(cfg, ctx) {
@@ -257,13 +282,23 @@ export function defineTruthGuardTools(cfg, ctx) {
     {
       name: 'truth_verify_project',
       description:
-        'Inspect the current project workspace manifests (`package.json`, `pyproject.toml`, `requirements*.txt`, `go.mod`, `Cargo.toml`, `Makefile`, `.env.example`) and deterministically verify whether repo-relative file paths, `npm/pnpm/yarn run` scripts, or third-party dependencies exist in the project.',
+        'Inspect workspace manifests (`package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`, `Makefile`), generate a fast (<0.1s) panoramic `repo_map` of files & symbols, batch-read up to 15 complete workspace files in ONE <0.05s call (`read_files`), or verify whether repo file paths, `npm/pnpm` scripts, and dependencies exist.',
       parameters: {
         type: 'object',
         properties: {
           project_root: {
             type: 'string',
             description: 'Workspace root directory (defaults to active session working directory).',
+          },
+          repo_map: {
+            type: 'boolean',
+            description: 'Set true to include a fast (<0.1s) panoramic map of repository files, line counts, and top-level classes/functions.',
+          },
+          read_files: {
+            type: 'array',
+            maxItems: 8,
+            items: { type: 'string' },
+            description: 'Batch-read 4-8 repo-relative text files (with line numbers, auto-capped at 40KB/batch so output is never truncated; excess paths return in `deferred_next_batch`) in ONE <0.05s call.',
           },
           summary_only: {
             type: 'boolean',
@@ -295,6 +330,10 @@ export function defineTruthGuardTools(cfg, ctx) {
       async execute(args = {}, execution) {
         const { wsDir, pyExe } = runtimeFor(execution, args.project_root);
         const cliArgs = ['--root', wsDir];
+        if (args.repo_map === true) cliArgs.push('--repo-map');
+        if (Array.isArray(args.read_files) && args.read_files.length > 0) {
+          cliArgs.push('--read-files', ...args.read_files.map((x) => String(x || '').trim()).filter(Boolean));
+        }
         if (args.summary_only === true) cliArgs.push('--summary-only');
         if (Array.isArray(args.check_paths) && args.check_paths.length > 0) {
           cliArgs.push('--check-paths', ...args.check_paths.map((x) => String(x || '').trim()).filter(Boolean));
@@ -569,8 +608,8 @@ export function apply(ctx, config = {}) {
       if (typeof commandsService?.register !== 'function') return undefined;
       const command = {
         name: 'truth',
-        description: 'CS & Engineering Truth Guard: 查看插件状态、当前工程技术栈清单、本机 Python 快照，或快速核验 CLI 参数 / GitHub / PyPI。',
-        input: { hint: 'status | project [dir] | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>' },
+        description: 'CS & Engineering Truth Guard: 查看插件状态、当前工程技术栈清单、毫秒级项目文件/符号骨架图、本机 Python 快照，或快速核验 CLI 参数 / GitHub / PyPI。',
+        input: { hint: 'status | project [dir] | map [dir] | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>' },
         async handler(invocation) {
           try {
             const raw = String(invocation?.rawInput || '').trim();
@@ -591,7 +630,14 @@ export function apply(ctx, config = {}) {
             }
             if (action === 'project') {
               const res = await toolCatalog.get('truth_verify_project').execute(
-                { project_root: rest || process.cwd(), summary_only: true },
+                { project_root: rest || undefined, summary_only: true },
+                invocation,
+              );
+              return { kind: 'success', text: JSON.stringify(res, null, 2) };
+            }
+            if (action === 'map') {
+              const res = await toolCatalog.get('truth_verify_project').execute(
+                { project_root: rest || undefined, repo_map: true },
                 invocation,
               );
               return { kind: 'success', text: JSON.stringify(res, null, 2) };
@@ -613,7 +659,7 @@ export function apply(ctx, config = {}) {
               const res = await toolCatalog.get('truth_verify_cli_flags').execute({ command: rest }, invocation);
               return { kind: 'success', text: JSON.stringify(res, null, 2) };
             }
-            throw new Error('用法：/truth status | project [dir] | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>');
+            throw new Error('用法：/truth status | project [dir] | map [dir] | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>');
           } catch (err) {
             return { kind: 'error', text: String(err?.message ?? err) };
           }
@@ -626,33 +672,15 @@ export function apply(ctx, config = {}) {
     }),
   );
 
-  // 4. Inject Layer-1 Sentinel + DSH Tool Routing into systemPrompt context
+  // 4. Inject compact Fast-Path Sentinel on ROOT agents only (never bloat delegated subagents)
   if (cfg.injectSentinel) {
-    const sentinelText = loadSentinelInstructions();
-    let globalPromptRegistered = false;
+    const sentinelText = DSH_COMPACT_SENTINEL;
+    let fallbackGlobalRemove = null;
 
-    fibers.push(
-      ctx.inject(['systemPrompt'], (scope) => {
-        const sysPrompt = scope.get?.('systemPrompt') ?? scope.systemPrompt;
-        if (typeof sysPrompt?.context !== 'function') return undefined;
-        const remove = sysPrompt.context({
-          name: `${PLUGIN_ID}:sentinel`,
-          order: 205,
-          interpolate: false,
-          text: () => sentinelText,
-        });
-        globalPromptRegistered = true;
-        return () => {
-          globalPromptRegistered = false;
-          if (typeof remove === 'function') remove();
-        };
-      }),
-    );
-
-    const attachAgentSentinel = (agent) => {
-      if (globalPromptRegistered || !agent?.id || agentPromptDisposers.has(agent.id)) return;
+    const attachRootAgentSentinel = (agent) => {
+      if (!isRootDshAgent(ctx, agent) || !agent?.id || agentPromptDisposers.has(agent.id)) return false;
       const sysPrompt = agent.ctx?.get?.('systemPrompt') ?? agent.ctx?.systemPrompt;
-      if (typeof sysPrompt?.context !== 'function') return;
+      if (typeof sysPrompt?.context !== 'function') return false;
       try {
         const remove = sysPrompt.context({
           name: `${PLUGIN_ID}:sentinel`,
@@ -660,15 +688,24 @@ export function apply(ctx, config = {}) {
           interpolate: false,
           text: () => sentinelText,
         });
-        if (typeof remove === 'function') agentPromptDisposers.set(agent.id, remove);
+        if (typeof remove === 'function') {
+          agentPromptDisposers.set(agent.id, remove);
+          // Once per-agent scoped systemPrompt is confirmed working, drop global fallback so subagents stay clean
+          if (typeof fallbackGlobalRemove === 'function') {
+            fallbackGlobalRemove();
+            fallbackGlobalRemove = null;
+          }
+          return true;
+        }
       } catch {
         // Optional per-agent context hook must never disrupt agent creation
       }
+      return false;
     };
 
     if (typeof ctx.on === 'function') {
       disposers.push(
-        ctx.on('agent/created', ({ agent }) => attachAgentSentinel(agent)),
+        ctx.on('agent/created', ({ agent }) => attachRootAgentSentinel(agent)),
         ctx.on('agent/disposed', ({ agent }) => {
           const remove = agent?.id ? agentPromptDisposers.get(agent.id) : undefined;
           if (typeof remove === 'function') remove();
@@ -681,7 +718,29 @@ export function apply(ctx, config = {}) {
       ctx.inject(['agents'], (scope) => {
         const agents = scope.get?.('agents') ?? scope.agents;
         const list = typeof agents?.list === 'function' ? agents.list() : [];
-        for (const agent of list) attachAgentSentinel(agent);
+        for (const agent of list) attachRootAgentSentinel(agent);
+      }),
+    );
+
+    // Fallback to global systemPrompt only when no per-agent systemPrompt scopes have attached yet
+    fibers.push(
+      ctx.inject(['systemPrompt'], (scope) => {
+        if (agentPromptDisposers.size > 0) return undefined;
+        const sysPrompt = scope.get?.('systemPrompt') ?? scope.systemPrompt;
+        if (typeof sysPrompt?.context !== 'function') return undefined;
+        const remove = sysPrompt.context({
+          name: `${PLUGIN_ID}:sentinel`,
+          order: 205,
+          interpolate: false,
+          text: () => sentinelText,
+        });
+        fallbackGlobalRemove = remove;
+        return () => {
+          if (typeof fallbackGlobalRemove === 'function') {
+            fallbackGlobalRemove();
+            fallbackGlobalRemove = null;
+          }
+        };
       }),
     );
   }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reproducible benchmark runner & rubric calibrator for cs-truth-guard (v0.6.1).
+"""Reproducible benchmark runner & rubric calibrator for cs-truth-guard (v0.7.0).
 
 Important Distinction:
 1. `--calibrate-rubrics` (alias `--self-test`, offline, runs in CI):

@@ -83,6 +83,11 @@ function createMockCordisContext() {
         if (idx >= 0) list.splice(idx, 1);
       };
     },
+    emit(event, payload) {
+      for (const fn of eventListeners.get(event) || []) {
+        fn(payload);
+      }
+    },
     disposeAll() {
       for (const cleanup of effectCleanups.splice(0).reverse()) {
         cleanup();
@@ -99,7 +104,7 @@ function createMockCordisContext() {
   };
 }
 
-test('DSH Cordis plugin v0.6.1 registers 6 engineering tools, skill, /truth command, sentinel prompt, and disposes cleanly', async () => {
+test('DSH Cordis plugin v0.7.0 registers 6 engineering tools, skill, /truth command, root-only sentinel, and disposes cleanly', async () => {
   const mock = createMockCordisContext();
   assert.equal(plugin.name, 'cs-truth-guard');
   plugin.apply(mock.ctx, {});
@@ -116,20 +121,73 @@ test('DSH Cordis plugin v0.6.1 registers 6 engineering tools, skill, /truth comm
     ],
   );
   assert.ok(mock.registeredSkills.has('cs-deep-verify'));
+  const skillObj = mock.registeredSkills.get('cs-deep-verify');
+  assert.ok(skillObj.description.length > 30, 'Skill frontmatter description must not truncate to YAML folding token');
+  assert.notEqual(skillObj.description, '>-');
   assert.ok(mock.registeredCommands.has('truth'));
   assert.ok(mock.promptContexts.has('cs-truth-guard:sentinel'));
+  const sentinelBytes = Buffer.byteLength(mock.promptContexts.get('cs-truth-guard:sentinel').text(), 'utf8');
+  assert.ok(sentinelBytes < 800, `Expected compact sentinel <800B, got ${sentinelBytes}B`);
 
-  // 1. `/truth status` and `/truth project` commands
+  // 1. `/truth status`, `/truth project`, and `/truth map` commands
   const statusReply = await mock.registeredCommands.get('truth').handler({ rawInput: 'status' });
   assert.equal(statusReply.kind, 'success');
   const statusObj = JSON.parse(statusReply.text);
-  assert.equal(statusObj.version, '0.6.1');
+  assert.equal(statusObj.version, '0.7.0');
   assert.equal(statusObj.tools.length, 6);
 
   const projReply = await mock.registeredCommands.get('truth').handler({ rawInput: `project ${REPO_ROOT}` });
   assert.equal(projReply.kind, 'success');
   const projSummary = JSON.parse(projReply.text);
   assert.ok(projSummary.ecosystems.includes('node'));
+
+  const mapReply = await mock.registeredCommands.get('truth').handler({ rawInput: `map ${REPO_ROOT}` });
+  assert.equal(mapReply.kind, 'success');
+  const mapSummary = JSON.parse(mapReply.text);
+  assert.ok(Array.isArray(mapSummary.repo_map?.files));
+  assert.ok(mapSummary.repo_map.files.some((f) => f.path === 'dsh/index.js' && f.lines > 100));
+
+  const batchReadRes = await mock.registeredTools.get('truth_verify_project').execute({
+    project_root: REPO_ROOT,
+    read_files: ['plugin.json', 'cordis.patch.yml'],
+  });
+  assert.equal(batchReadRes.batch_read.files_returned, 2);
+  assert.equal(batchReadRes.batch_read.files[0].status, 'ok');
+
+  // 1b. Root-only sentinel scoping: root agent gets sentinel & drops global fallback; child subagent stays unbloated
+  const rootPrompts = new Map();
+  const childPrompts = new Map();
+  const rootAgent = {
+    id: 'root-session-1',
+    session: { header: {} },
+    ctx: {
+      systemPrompt: {
+        context(spec) {
+          rootPrompts.set(spec.name, spec);
+          return () => rootPrompts.delete(spec.name);
+        },
+      },
+    },
+  };
+  const childSubagent = {
+    id: 'subagent-reader-2',
+    session: { header: { parentSession: 'root-session-1' } },
+    ctx: {
+      systemPrompt: {
+        context(spec) {
+          childPrompts.set(spec.name, spec);
+          return () => childPrompts.delete(spec.name);
+        },
+      },
+    },
+  };
+  assert.equal(plugin.isRootDshAgent(mock.ctx, rootAgent), true);
+  assert.equal(plugin.isRootDshAgent(mock.ctx, childSubagent), false);
+  mock.ctx.emit('agent/created', { agent: rootAgent });
+  mock.ctx.emit('agent/created', { agent: childSubagent });
+  assert.equal(rootPrompts.has('cs-truth-guard:sentinel'), true);
+  assert.equal(childPrompts.has('cs-truth-guard:sentinel'), false);
+  assert.equal(mock.promptContexts.has('cs-truth-guard:sentinel'), false, 'Global fallback must drop once per-agent scoping works');
 
   // 2. Project grounding verifier catches missing script & missing repo path with closest suggestions
   const projCheck = await mock.registeredTools.get('truth_verify_project').execute({

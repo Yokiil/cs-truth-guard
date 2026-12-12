@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-candidate-execution Python snippet syntax, import, attribute & call-signature verifier (v0.6.1).
+"""Zero-candidate-execution Python snippet syntax, import, attribute & call-signature verifier (v0.7.0).
 
 Catches common LLM code-generation hallucinations BEFORE handing a script to the user,
 without executing a single line of the candidate snippet:
@@ -272,7 +272,14 @@ def verify_python_code(
             ],
         }
 
-    envs = sibling_envs if sibling_envs is not None else py_inspect.discover_python_envs(work_dir)
+    cached_envs: list[dict[str, str]] | None = sibling_envs
+
+    def _get_sibling_envs() -> list[dict[str, str]]:
+        nonlocal cached_envs
+        if cached_envs is None:
+            cached_envs = py_inspect.discover_python_envs(work_dir)
+        return cached_envs
+
     local_cwd_mods = _local_defined_root_modules(work_dir) if allow_cwd else set()
 
     saved_path = list(sys.path)
@@ -310,7 +317,7 @@ def verify_python_code(
             return "ok"
 
         if not pure_static:
-            res = py_inspect.resolve_dotted(mod_name, sibling_envs=envs, allow_cwd=allow_cwd, cwd=work_dir)
+            res = py_inspect.resolve_dotted(mod_name, sibling_envs=_get_sibling_envs(), allow_cwd=allow_cwd, cwd=work_dir)
             if res["status"] == "found":
                 return "ok"
             if res.get("found_in_sibling_envs"):
@@ -335,7 +342,7 @@ def verify_python_code(
                 )
                 return "missing"
         else:
-            alt = py_inspect.find_module_in_other_envs(root, envs)
+            alt = py_inspect.find_module_in_other_envs(root, _get_sibling_envs())
             if alt:
                 warnings.append(
                     {
@@ -384,7 +391,7 @@ def verify_python_code(
             return
 
         # 2. CWD-isolated reflection via py_inspect (handles C-extensions, class methods, dynamic exports)
-        res = py_inspect.resolve_dotted(full_dotted, sibling_envs=envs, allow_cwd=allow_cwd, cwd=work_dir)
+        res = py_inspect.resolve_dotted(full_dotted, sibling_envs=cached_envs, allow_cwd=allow_cwd, cwd=work_dir)
         if res["status"] == "attribute_not_found":
             issues.append(
                 {

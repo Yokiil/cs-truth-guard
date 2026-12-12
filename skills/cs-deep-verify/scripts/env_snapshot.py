@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compact (<1KB) local developer environment snapshot generator (v0.6.1).
+"""Compact (<1KB) local developer environment snapshot generator (v0.7.0).
 
 Eliminates the 15-20s first-turn "probe environment" round-trip by caching a lightweight,
 secret-free summary of the local OS, shell syntax constraints, Python + sibling Conda/.venv
@@ -18,6 +18,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import importlib.util
 import json
@@ -85,18 +86,43 @@ def _peek_sibling_env_packages(env_dir: Path) -> dict[str, str]:
     return found
 
 
+def _probe_single_cli(label: str, cmd: list[str]) -> tuple[str, str] | None:
+    resolved = shutil.which(cmd[0])
+    if not resolved:
+        return None
+    exec_cmd = (
+        ["cmd.exe", "/d", "/c", resolved, *cmd[1:]]
+        if os.name == "nt" and resolved.lower().endswith((".cmd", ".bat"))
+        else [resolved, *cmd[1:]]
+    )
+    try:
+        proc = subprocess.run(
+            exec_cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=3,
+            check=False,
+        )
+        lines = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip().splitlines()
+        if not lines:
+            return None
+        first_line = lines[0]
+        m = VERSION_RE.search(first_line)
+        return (label, m.group(1) if m else first_line[:32])
+    except Exception:
+        return None
+
+
 def _probe_cli_versions() -> dict[str, str]:
     versions: dict[str, str] = {}
-    for label, cmd in CLI_PROBES:
-        if not shutil.which(cmd[0]):
-            continue
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=3, check=False)
-            first_line = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip().splitlines()[0]
-            m = VERSION_RE.search(first_line)
-            versions[label] = m.group(1) if m else first_line[:32]
-        except Exception:
-            continue
+    with ThreadPoolExecutor(max_workers=len(CLI_PROBES)) as pool:
+        futures = [pool.submit(_probe_single_cli, label, cmd) for label, cmd in CLI_PROBES]
+        for fut in futures:
+            res = fut.result()
+            if res is not None:
+                versions[res[0]] = res[1]
     return versions
 
 

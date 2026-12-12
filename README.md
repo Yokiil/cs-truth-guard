@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml)
 
-> **Practical Anti-Hallucination & Engineering Verification Toolchain for Software Development and AI/CS Projects (`v0.6.1`).**  
+> **Practical Anti-Hallucination & Low-Latency Engineering Verification Toolchain for Software Development and AI/CS Projects (`v0.7.0`).**  
 > Native plugin for **DeepSeek Harness (`DSH`)** and **Google Antigravity**, plus full compatibility with **Claude Code**, **Cursor**, and `SKILL.md`.
 
 日常用大模型写计算机工程项目时，真正拖慢开发进度的往往不是理论概念，而是 **4 类高频“工程翻车幻觉”**：
@@ -17,8 +17,10 @@
 
 ## Core Engineering Capabilities & Security Boundaries (核心能力与安全边界)
 
-1. **工程上下文对齐（`verify_project.py` / `truth_verify_project`）**：
-   自动识别当前工作区的 `package.json`（含根据锁文件识别 `pnpm`/`yarn`/`bun`/`npm` 及可用 `scripts`）、`pyproject.toml` / `requirements*.txt`、`go.mod`、`Cargo.toml`、`Makefile` 与 `.env.example` 键名（绝不读取真实 `.env` 密钥），校验文件路径、脚本命令与依赖包是否真实存在于当前项目，缺失时自动给出仓库内最接近的真实候选路径/脚本。
+1. **工程上下文对齐与毫秒级全景骨架图（`verify_project.py` / `truth_verify_project`）**：
+   - 自动识别当前工作区的 `package.json`（含根据锁文件识别 `pnpm`/`yarn`/`bun`/`npm` 及可用 `scripts`）、`pyproject.toml` / `requirements*.txt`、`go.mod`、`Cargo.toml`、`Makefile` 与 `.env.example` 键名（绝不读取真实 `.env` 或 `.local.json` 密钥），校验文件路径、脚本命令与依赖包是否真实存在于当前项目，缺失时自动给出最接近候选。
+   - **全景文件与符号骨架图 + 单次多文件批量直读（`--repo-map` + `--read-files` / `read_files`）**：基于 `git ls-files` 快速索引与静态 AST/符号提取，在 `<0.1s` 内单次输出项目文件列表、行数、模块摘要与顶层类/函数清单，并支持单次调用安全批量直读最多 15 个工作区源码文件（严格拦截 `../` 越界及 `.env`/`.local.json`），彻底消除 20+ 轮逐文件串行探索与分段翻页延迟。
+   - **只读快车道与子代理去膨胀**：常驻规则压至 `<800B`，仅在根会话（Root Agent）注入，绝不污染委派子智能体（Subagents），且在纯代码阅读/走查任务中严禁触发环境探测或外部注册表仪式。
 2. **代码语法、导入、属性与函数调用参数预检（`verify_snippet.py` / `py_inspect.py`）**：
    - **候选代码绝不执行，且默认隔离 CWD**：对候选脚本或 Markdown 代码块仅做 `ast.parse` 语法树与调用点分析，**绝不执行候选代码中的任何语句**；默认将当前工作目录（CWD）移出 `sys.path` 防止同名恶意模块被意外导入。
    - **支持 `ast.Call` 关键字参数（`kwargs`）与参数个数核验**：基于 `inspect.signature`（含标准库转发包装器与子类实例追踪）在贴出代码前直接拦截假参数名并返回 `closest_valid_parameters`（例如 `capture=True` → 提示 `capture_output`）。
@@ -26,7 +28,8 @@
 3. **开源选型、依赖供应链与外链存活核验（`verify_registry.py`）**：
    - **GitHub 仓库状态**：检测仓库是否 `404`、是否已被标记为 **`archived: true`（归档停更）** 或超过 2 年无提交（`STALE`），防止项目选型踩坑；
    - **PyPI / npm 防抢注（Slopsquatting）信号**：不仅检查包是否存在，还返回历史发版次数、首次发版日期与是否绑定公开源码仓库（`trust_signals`）；
-   - **文档 URL 防死链（带 SSRF 私网地址拦截）**，以及按需可选的技术论文核验（`arxiv` / `openalex` / `doi`）。
+   - **文档 URL 防死链（带 SSRF 私网地址拦截）**，以及按需可选的技术论文核验（`arxiv` / `openalex` / `doi`）；
+   - **跨平台 TLS 证书与 GitHub 限流容错**：便携版 Python 遇到系统根证书缺失（`SSLCertVerificationError`）时自动按序回退 `certifi` 与系统原生证书库 `curl`（保持完整 TLS 证书校验与逐跳 SSRF 拦截，绝不关闭证书验证），`github` 核验遇到匿名 API 限流（`403/429`）时自动回退已登录的 `gh api`。
 4. **交付前工程 `Stop` 门禁（`hooks/stop_guard.py`，可选开启）**：
    开启 `hooks.json` 后，在回答输出前自动执行纯静态兜底核验：
    - 拦截回答中 `python` 代码块的 `SyntaxError`、不存在的标准库符号及标准库假关键字参数（自动跳过显式标注为“错误示例/反例”的代码块，且不误拦本机未装的远程第三方包）；
@@ -37,14 +40,15 @@
 
 ---
 
-## Architecture (`v0.6.1` 工程核验闭环)
+## Architecture (`v0.7.0` 低延迟工程核验闭环)
 
 ```mermaid
 flowchart TD
-    Q["日常软件工程 / CS / AI 开发任务"] --> L1["Layer 1: 常驻工程分级哨兵 (rules/AGENTS.md)"]
+    Q["日常软件工程 / CS / AI 开发任务"] --> L1["Layer 1: <800B 根会话轻量哨兵 (rules/AGENTS.md / DSH Root Only)"]
+    L1 -->|"阅读 / 总结 / 走查本地代码库"| ReadFast["只读快车道: 可选单次 --repo-map (<0.1s) + 单轮并行批量读取 4-8 个文件"]
     L1 -->|"算法 / OS / 协议等稳定计算机基础"| Fast["直接作答 (零额外工具开销)"]
     L1 -->|"提问隐含错误 API / 错误技术前提"| Refute["反迎合纠偏: 先用实测证据驳斥错误前提再给方案"]
-    L1 -->|"工程代码编写 / 命令推荐 / 依赖选型 / 排障"| L2["Layer 2: 工程深度核验 (cs-deep-verify)"]
+    L1 -->|"输出代码 / 项目命令 / CLI 参数 / 外部依赖选型"| L2["Layer 2: 单跳按症状精准核验 (cs-deep-verify)"]
 
     L2 --> P0["1. 当前仓库对齐 (verify_project.py: 依赖清单 / package.json 脚本 / 真实文件路径)"]
     L2 --> P1["2. 代码与 CLI 预检 (verify_snippet.py 语法+导入+kwargs 签名 / verify_cli_flags.py / py_inspect.py)"]
@@ -65,10 +69,10 @@ flowchart TD
 ```text
 cs-truth-guard/
 ├── .github/workflows/ci.yml                 # Windows / Ubuntu / macOS 多版本 Python + Node DSH 持续集成
-├── package.json                             # DeepSeek Harness (DSH) 原生 Cordis 插件清单 (v0.6.1)
+├── package.json                             # DeepSeek Harness (DSH) 原生 Cordis 插件清单 (v0.7.0)
 ├── cordis.patch.yml                         # DSH Profile Bundle 注入声明
-├── dsh/index.js                             # DSH 原生插件入口 (注册 6 个 truth_* 工程核验工具、Skill、哨兵与 /truth 命令)
-├── plugin.json                              # Google Antigravity 原生插件清单 (v0.6.1)
+├── dsh/index.js                             # DSH 原生插件入口 (注册 6 个 truth_* 工具、Skill、仅根代理哨兵与 /truth 命令)
+├── plugin.json                              # Google Antigravity 原生插件清单 (v0.7.0)
 ├── hooks.json                               # 可选 Stop 工程交付门禁配置 (默认 enabled: false)
 ├── rules/AGENTS.md                          # [Layer 1] 常驻工程分级哨兵与危险词自停规则
 ├── skills/cs-deep-verify/
@@ -128,8 +132,8 @@ macOS / Linux：`./scripts/install-local.sh link`
 ```bash
 npx skills add Yokiil/cs-truth-guard --skill cs-deep-verify
 
-# 生产或团队环境建议锁定 Release Tag (如 v0.6.1) 部署：
-git clone --branch v0.6.1 --depth 1 https://github.com/Yokiil/cs-truth-guard.git
+# 生产或团队环境建议锁定 Release Tag (如 v0.7.0) 部署：
+git clone --branch v0.7.0 --depth 1 https://github.com/Yokiil/cs-truth-guard.git
 ```
 
 ---
@@ -137,8 +141,8 @@ git clone --branch v0.6.1 --depth 1 https://github.com/Yokiil/cs-truth-guard.git
 ## Practical CLI Usage
 
 ```bash
-# 1. 盘点当前工程项目的技术栈清单，并校验脚本命令、文件路径、第三方包是否真实存在于项目中
-python skills/cs-deep-verify/scripts/verify_project.py --root . --summary-only
+# 1. 盘点当前工程项目的技术栈清单、生成 <0.1s 全景文件/符号骨架图 (--repo-map)，或校验脚本命令与路径
+python skills/cs-deep-verify/scripts/verify_project.py --root . --repo-map
 python skills/cs-deep-verify/scripts/verify_project.py --root . --check-scripts test:dsh build:prod --check-paths dsh/index.js
 
 # 2. 贴代码前预检语法、导入、类属性与函数关键字参数 kwargs（完全禁止目标包顶层导入副作用请加 --pure-static）

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic registry, repository, link & academic verifier for cs-truth-guard (v0.6.1).
+"""Deterministic registry, repository, link & academic verifier for cs-truth-guard (v0.7.0).
 
 Supported registries (all zero-dependency, no API key required):
 - `arxiv`: Verify arXiv IDs (modern & legacy `cs/...`) or search exact paper titles.
@@ -23,11 +23,15 @@ from __future__ import annotations
 
 import argparse
 from datetime import datetime, timezone
+import email.message
 import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
+import ssl
+import subprocess
 import sys
 from typing import Any
 import urllib.error
@@ -35,7 +39,12 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-USER_AGENT = "cs-truth-guard/0.6.1 (https://github.com/Yokiil/cs-truth-guard)"
+try:
+    import certifi  # Optional Mozilla CA bundle fallback for portable Pythons
+except ImportError:  # pragma: no cover
+    certifi = None  # type: ignore[assignment]
+
+USER_AGENT = "cs-truth-guard/0.7.0 (https://github.com/Yokiil/cs-truth-guard)"
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
 ARXIV_ID_RE = re.compile(
     r"^(?:arxiv:)?(?P<id>\d{4}\.\d{4,5}|[a-z\-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?$",
@@ -46,13 +55,116 @@ GITHUB_REPO_RE = re.compile(
 )
 
 
+CURL_META_MARKER = b"\n__CS_TRUTH_GUARD_CURL_META__:"
+
+
+def _is_ssl_verification_error(exc: BaseException) -> bool:
+    if isinstance(exc, ssl.SSLError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), ssl.SSLError):
+        return True
+    msg = str(exc).upper()
+    return "CERTIFICATE_VERIFY_FAILED" in msg or "SSL: CERTIFICATE" in msg
+
+
+def _build_certifi_ssl_context() -> ssl.SSLContext | None:
+    if certifi is None:
+        return None
+    cafile = certifi.where()
+    if not cafile or not os.path.isfile(cafile):
+        return None
+    return ssl.create_default_context(cafile=cafile)
+
+
+def _curl_request(
+    url: str,
+    *,
+    timeout: float = 10.0,
+    headers: dict[str, str] | None = None,
+    max_redirects: int = 5,
+) -> tuple[int, str, bytes]:
+    """OS-trust-store TLS fallback using native `curl` (Windows Schannel / macOS SecureTransport / Linux CA).
+
+    Security invariants:
+    - NEVER disables TLS certificate or hostname verification (`-k` / `--insecure` is strictly forbidden).
+    - Restricts protocols to `http,https` and validates EVERY redirect hop through `_assert_public_http_url`
+      so SSRF protection is identical to `_SafePublicRedirectHandler`.
+    """
+    curl_bin = shutil.which("curl.exe" if os.name == "nt" else "curl") or shutil.which("curl")
+    if not curl_bin:
+        raise RuntimeError("Native `curl` binary is unavailable for OS-trust-store TLS fallback.")
+
+    curr_url = url
+    max_time = str(max(2, int(round(timeout))))
+    for _ in range(max_redirects + 1):
+        _assert_public_http_url(curr_url)
+        cmd = [
+            curl_bin,
+            "-sS",
+            "--proto",
+            "=http,https",
+            "--max-time",
+            max_time,
+            "-w",
+            "\n__CS_TRUTH_GUARD_CURL_META__:%{http_code}\t%{redirect_url}",
+        ]
+        for hk, hv in (headers or {}).items():
+            cmd.extend(["-H", f"{hk}: {hv}"])
+        cmd.append(curr_url)
+
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout + 3.0,
+            check=False,
+        )
+        raw_out = proc.stdout or b""
+        marker_idx = raw_out.rfind(CURL_META_MARKER)
+        if proc.returncode != 0 and marker_idx < 0:
+            err_txt = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()
+            raise urllib.error.URLError(err_txt or f"curl exited with code {proc.returncode}")
+
+        body = raw_out[:marker_idx] if marker_idx >= 0 else raw_out
+        meta_raw = raw_out[marker_idx + len(CURL_META_MARKER) :].decode("utf-8", errors="ignore").strip() if marker_idx >= 0 else "0\t"
+        parts = meta_raw.split("\t", 1)
+        code = int(parts[0]) if parts and parts[0].isdigit() else 0
+        redirect_url = parts[1].strip() if len(parts) > 1 else ""
+
+        if code in (301, 302, 303, 307, 308) and redirect_url:
+            curr_url = urllib.parse.urljoin(curr_url, redirect_url)
+            continue
+        if code >= 400:
+            raise urllib.error.HTTPError(curr_url, code, f"HTTP {code}", email.message.Message(), None)
+        if code == 0:
+            err_txt = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()
+            raise urllib.error.URLError(err_txt or "curl returned HTTP status 000")
+        return (code, curr_url, body)
+
+    raise urllib.error.HTTPError(curr_url, 310, "Too many redirects", email.message.Message(), None)
+
+
 def _http_get(url: str, timeout: float = 10.0, extra_headers: dict[str, str] | None = None) -> bytes:
     headers = {"User-Agent": USER_AGENT}
     if extra_headers:
         headers.update(extra_headers)
     req = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+    except Exception as exc:
+        if not _is_ssl_verification_error(exc):
+            raise
+        certifi_ctx = _build_certifi_ssl_context()
+        if certifi_ctx is not None:
+            try:
+                with urllib.request.urlopen(req, timeout=timeout, context=certifi_ctx) as resp:
+                    return resp.read()
+            except Exception as cert_exc:
+                if not _is_ssl_verification_error(cert_exc):
+                    raise
+        _, _, body = _curl_request(url, timeout=timeout, headers=headers)
+        return body
 
 
 def _clean_ws(text: str) -> str:
@@ -364,6 +476,80 @@ def verify_npm(package_name: str) -> dict[str, Any]:
         return {"tool": "verify_registry", "registry": "npm", "query": package_name, "status": "network_error", "error": str(exc)}
 
 
+def _gh_api_fetch_repo(owner: str, repo: str, api_url: str, timeout: float = 10.0) -> dict[str, Any] | None:
+    """Authenticated `gh api repos/<owner>/<repo>` fallback for rate-limited (HTTP 403/429) or proxy environments."""
+    gh_bin = shutil.which("gh")
+    if not gh_bin:
+        return None
+    try:
+        proc = subprocess.run(
+            [gh_bin, "api", f"repos/{owner}/{repo}"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=timeout,
+            check=False,
+        )
+    except Exception:
+        return None
+    if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            parsed = json.loads(proc.stdout)
+            return parsed if isinstance(parsed, dict) else None
+        except json.JSONDecodeError:
+            return None
+    combined_err = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+    if "404" in combined_err or "Not Found" in combined_err:
+        raise urllib.error.HTTPError(api_url, 404, "Not Found", email.message.Message(), None)
+    return None
+
+
+def _format_github_repo_payload(repo_input: str, owner: str, repo: str, data: dict[str, Any]) -> dict[str, Any]:
+    archived = bool(data.get("archived"))
+    disabled = bool(data.get("disabled"))
+    pushed_at = str(data.get("pushed_at") or "")
+    pushed_date = pushed_at[:10] if len(pushed_at) >= 10 else None
+    lic = (data.get("license") or {}).get("spdx_id") if isinstance(data.get("license"), dict) else None
+
+    warnings: list[str] = []
+    if archived:
+        warnings.append(
+            "ARCHIVED: This repository is archived (read-only / unmaintained). Warn the user before recommending it."
+        )
+    if disabled:
+        warnings.append("DISABLED: This repository is marked disabled on GitHub.")
+    if pushed_date:
+        try:
+            dt_push = datetime.fromisoformat(pushed_date).replace(tzinfo=timezone.utc)
+            age_days = (datetime.now(timezone.utc) - dt_push).days
+            if age_days > 730 and not archived:
+                warnings.append(
+                    f"STALE: No commits pushed in {age_days // 365}+ years (last push: {pushed_date}); verify compatibility with current runtimes."
+                )
+        except ValueError:
+            pass
+
+    return {
+        "tool": "verify_registry",
+        "registry": "github",
+        "query": repo_input,
+        "status": "found",
+        "repository": {
+            "full_name": data.get("full_name", f"{owner}/{repo}"),
+            "html_url": data.get("html_url", f"https://github.com/{owner}/{repo}"),
+            "description": data.get("description") or "",
+            "archived": archived,
+            "disabled": disabled,
+            "stargazers_count": data.get("stargazers_count", 0),
+            "default_branch": data.get("default_branch", "main"),
+            "pushed_at": pushed_date,
+            "license": lic,
+        },
+        "maintenance_warnings": warnings,
+    }
+
+
 def verify_github(repo_input: str) -> dict[str, Any]:
     """Verify GitHub repository existence, archived/disabled status, and maintenance freshness."""
     m = GITHUB_REPO_RE.match(repo_input.strip())
@@ -385,49 +571,16 @@ def verify_github(repo_input: str) -> dict[str, Any]:
 
     try:
         data = json.loads(_http_get(api_url, extra_headers=headers))
-        archived = bool(data.get("archived"))
-        disabled = bool(data.get("disabled"))
-        pushed_at = str(data.get("pushed_at") or "")
-        pushed_date = pushed_at[:10] if len(pushed_at) >= 10 else None
-        lic = (data.get("license") or {}).get("spdx_id") if isinstance(data.get("license"), dict) else None
-
-        warnings: list[str] = []
-        if archived:
-            warnings.append(
-                "ARCHIVED: This repository is archived (read-only / unmaintained). Warn the user before recommending it."
-            )
-        if disabled:
-            warnings.append("DISABLED: This repository is marked disabled on GitHub.")
-        if pushed_date:
-            try:
-                dt_push = datetime.fromisoformat(pushed_date).replace(tzinfo=timezone.utc)
-                age_days = (datetime.now(timezone.utc) - dt_push).days
-                if age_days > 730 and not archived:
-                    warnings.append(
-                        f"STALE: No commits pushed in {age_days // 365}+ years (last push: {pushed_date}); verify compatibility with current runtimes."
-                    )
-            except ValueError:
-                pass
-
-        return {
-            "tool": "verify_registry",
-            "registry": "github",
-            "query": repo_input,
-            "status": "found",
-            "repository": {
-                "full_name": data.get("full_name", f"{owner}/{repo}"),
-                "html_url": data.get("html_url", f"https://github.com/{owner}/{repo}"),
-                "description": data.get("description") or "",
-                "archived": archived,
-                "disabled": disabled,
-                "stargazers_count": data.get("stargazers_count", 0),
-                "default_branch": data.get("default_branch", "main"),
-                "pushed_at": pushed_date,
-                "license": lic,
-            },
-            "maintenance_warnings": warnings,
-        }
+        return _format_github_repo_payload(repo_input, owner, repo, data)
     except urllib.error.HTTPError as exc:
+        if exc.code in (403, 429):
+            try:
+                gh_data = _gh_api_fetch_repo(owner, repo, api_url)
+            except urllib.error.HTTPError as gh_http_exc:
+                exc = gh_http_exc
+                gh_data = None
+            if gh_data is not None:
+                return _format_github_repo_payload(repo_input, owner, repo, gh_data)
         if exc.code == 404:
             return {
                 "tool": "verify_registry",
@@ -438,6 +591,19 @@ def verify_github(repo_input: str) -> dict[str, Any]:
             }
         return {"tool": "verify_registry", "registry": "github", "query": repo_input, "status": "http_error", "code": exc.code}
     except Exception as exc:
+        try:
+            gh_data = _gh_api_fetch_repo(owner, repo, api_url)
+            if gh_data is not None:
+                return _format_github_repo_payload(repo_input, owner, repo, gh_data)
+        except urllib.error.HTTPError as gh_http_exc:
+            if gh_http_exc.code == 404:
+                return {
+                    "tool": "verify_registry",
+                    "registry": "github",
+                    "query": repo_input,
+                    "status": "not_found",
+                    "warning": "GitHub repository returned 404 (does not exist or is private). Do NOT cite this repository URL.",
+                }
         return {"tool": "verify_registry", "registry": "github", "query": repo_input, "status": "network_error", "error": str(exc)}
 
 
@@ -544,6 +710,75 @@ def verify_url(url_input: str, timeout: float = 10.0) -> dict[str, Any]:
         except ValueError as exc:
             return {"tool": "verify_registry", "registry": "url", "query": url_input, "status": "blocked_redirect", "error": str(exc)}
         except Exception as exc:
+            if _is_ssl_verification_error(exc):
+                certifi_ctx = _build_certifi_ssl_context()
+                if certifi_ctx is not None:
+                    try:
+                        cert_opener = urllib.request.build_opener(
+                            _SafePublicRedirectHandler,
+                            urllib.request.HTTPSHandler(context=certifi_ctx),
+                        )
+                        with cert_opener.open(req, timeout=timeout) as resp:
+                            code = getattr(resp, "status", 200)
+                            final_url = resp.geturl()
+                            _ = resp.read(512) if method == "GET" else b""
+                            return {
+                                "tool": "verify_registry",
+                                "registry": "url",
+                                "query": url_input,
+                                "status": "alive" if 200 <= code < 400 else "unexpected_status",
+                                "http_status": code,
+                                "final_url": final_url,
+                            }
+                    except urllib.error.HTTPError as cert_http_exc:
+                        if cert_http_exc.code in (404, 410):
+                            return {
+                                "tool": "verify_registry",
+                                "registry": "url",
+                                "query": url_input,
+                                "status": "dead_link",
+                                "http_status": cert_http_exc.code,
+                                "warning": f"URL returned HTTP {cert_http_exc.code} (dead/hallucinated link). Do NOT cite this URL.",
+                            }
+                    except ValueError as redir_exc:
+                        return {"tool": "verify_registry", "registry": "url", "query": url_input, "status": "blocked_redirect", "error": str(redir_exc)}
+                    except Exception:
+                        pass
+                try:
+                    code, final_url, _ = _curl_request(
+                        clean,
+                        timeout=timeout,
+                        headers={"User-Agent": USER_AGENT, "Range": "bytes=0-2047"},
+                    )
+                    return {
+                        "tool": "verify_registry",
+                        "registry": "url",
+                        "query": url_input,
+                        "status": "alive" if 200 <= code < 400 else "unexpected_status",
+                        "http_status": code,
+                        "final_url": final_url,
+                    }
+                except urllib.error.HTTPError as curl_http_exc:
+                    if curl_http_exc.code in (404, 410):
+                        return {
+                            "tool": "verify_registry",
+                            "registry": "url",
+                            "query": url_input,
+                            "status": "dead_link",
+                            "http_status": curl_http_exc.code,
+                            "warning": f"URL returned HTTP {curl_http_exc.code} (dead/hallucinated link). Do NOT cite this URL.",
+                        }
+                    return {
+                        "tool": "verify_registry",
+                        "registry": "url",
+                        "query": url_input,
+                        "status": "http_error",
+                        "http_status": curl_http_exc.code,
+                    }
+                except ValueError as curl_redir_exc:
+                    return {"tool": "verify_registry", "registry": "url", "query": url_input, "status": "blocked_redirect", "error": str(curl_redir_exc)}
+                except Exception as curl_exc:
+                    return {"tool": "verify_registry", "registry": "url", "query": url_input, "status": "unreachable", "error": str(curl_exc)}
             return {"tool": "verify_registry", "registry": "url", "query": url_input, "status": "unreachable", "error": str(exc)}
 
     return {"tool": "verify_registry", "registry": "url", "query": url_input, "status": "unreachable"}

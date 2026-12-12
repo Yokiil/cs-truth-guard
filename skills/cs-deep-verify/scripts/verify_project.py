@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Workspace & project manifest, script, dependency, and file-path verifier (v0.6.1).
+"""Workspace & project manifest, panoramic repo-map, script, dependency & path verifier (v0.7.0).
 
 Grounds coding agents in the ACTUAL current repository so generated commands, imports,
 and file references match the project's declared tech stack rather than generic defaults:
@@ -24,10 +24,13 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import ast
 import difflib
 import json
 from pathlib import Path
 import re
+import shutil
+import subprocess
 import sys
 from typing import Any
 
@@ -174,7 +177,76 @@ def _detect_node_package_manager(root: Path, pkg_json: dict[str, Any]) -> str:
     return "npm"
 
 
-def _collect_workspace_files(root: Path, max_files: int = 4000) -> list[str]:
+ALLOWED_ENV_TEMPLATES = frozenset({".env.example", ".env.sample", ".env.template"})
+LOCKFILE_NAMES = frozenset(
+    {"package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "poetry.lock", "Cargo.lock", "uv.lock"}
+)
+JS_TS_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("class ", re.compile(r"^(?:export\s+(?:default\s+)?)?class\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
+    ("", re.compile(r"^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
+    ("", re.compile(r"^export\s+(?:const|let|var)\s+([A-Za-z_$][\w$]*)", re.MULTILINE)),
+)
+GO_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("type ", re.compile(r"^type\s+([A-Za-z_]\w*)\s+(?:struct|interface)\b", re.MULTILINE)),
+    ("", re.compile(r"^func\s+(?:\([^)]+\)\s*)?([A-Za-z_]\w*)\s*\(", re.MULTILINE)),
+)
+RUST_SYMBOL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("type ", re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum|trait)\s+([A-Za-z_]\w*)", re.MULTILINE)),
+    ("", re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_]\w*)", re.MULTILINE)),
+)
+
+
+def _is_sensitive_or_ignored_rel_path(rel_posix: str) -> bool:
+    parts = [p for p in rel_posix.split("/") if p]
+    if not parts or any(p in IGNORED_WALK_DIRS for p in parts):
+        return True
+    name_low = parts[-1].lower()
+    if name_low in ALLOWED_ENV_TEMPLATES:
+        return False
+    if name_low == ".env" or name_low.startswith((".env.", ".local_env", ".credentials", ".pytest")):
+        return True
+    if name_low.endswith((".local.json", ".pem", ".key", ".pfx", ".p12")):
+        return True
+    return False
+
+
+def _collect_workspace_files(root: Path, max_files: int = 4000, *, files_only: bool = False) -> list[str]:
+    if (root / ".git").exists() and shutil.which("git"):
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=1.5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                git_files: list[str] = []
+                parent_dirs: set[str] = set()
+                seen: set[str] = set()
+                for raw_item in proc.stdout.split(b"\x00"):
+                    if not raw_item:
+                        continue
+                    rel = raw_item.decode("utf-8", errors="ignore").replace("\\", "/").strip("/")
+                    if not rel or rel in seen or _is_sensitive_or_ignored_rel_path(rel):
+                        continue
+                    if not (root / rel).is_file():
+                        continue
+                    seen.add(rel)
+                    git_files.append(rel)
+                    if not files_only and "/" in rel:
+                        segs = rel.split("/")
+                        for idx in range(1, len(segs)):
+                            parent_dirs.add("/".join(segs[:idx]))
+                    if len(git_files) >= max_files:
+                        break
+                if files_only:
+                    return sorted(git_files)
+                combined = sorted(parent_dirs | set(git_files))
+                return combined[:max_files]
+        except Exception:
+            pass
+
     results: list[str] = []
     stack = [root]
     while stack and len(results) < max_files:
@@ -187,12 +259,276 @@ def _collect_workspace_files(root: Path, max_files: int = 4000) -> list[str]:
             if entry.name in IGNORED_WALK_DIRS:
                 continue
             rel = entry.relative_to(root).as_posix()
-            results.append(rel)
-            if entry.is_dir() and not entry.is_symlink():
+            if _is_sensitive_or_ignored_rel_path(rel):
+                continue
+            is_dir = entry.is_dir() and not entry.is_symlink()
+            if not files_only or entry.is_file():
+                results.append(rel)
+            if is_dir:
                 stack.append(entry)
             if len(results) >= max_files:
                 break
-    return results
+    return sorted(results) if files_only else results
+
+
+def _has_python_files(root: Path, max_scan: int = 600) -> bool:
+    return any(rel.endswith(".py") for rel in _collect_workspace_files(root, max_files=max_scan, files_only=True))
+
+
+def _repo_map_priority(rel_posix: str) -> tuple[int, str]:
+    low = rel_posix.lower()
+    name = low.rsplit("/", 1)[-1]
+    if "/" not in rel_posix and name in {
+        "readme.md",
+        "package.json",
+        "pyproject.toml",
+        "cargo.toml",
+        "go.mod",
+        "plugin.json",
+        "cordis.patch.yml",
+        "makefile",
+    }:
+        return (0, low)
+    if name in LOCKFILE_NAMES or low.endswith((".jsonl", ".csv", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".pdf", ".zstd")):
+        return (3, low)
+    if low.startswith(("tests/", "test/", "__tests__/", "evals/results/")):
+        return (2, low)
+    return (1, low)
+
+
+def _trim_summary(raw: str, max_len: int = 96) -> str:
+    clean = " ".join(raw.strip().split())
+    if len(clean) <= max_len:
+        return clean
+    return clean[: max_len - 3].rstrip() + "..."
+
+
+def _summarize_repo_file(full_path: Path, rel_posix: str, max_symbols: int = 12) -> dict[str, Any]:
+    try:
+        st = full_path.stat()
+    except OSError:
+        return {"path": rel_posix, "lines": 0}
+
+    if st.st_size > 512_000:
+        return {"path": rel_posix, "size_kb": round(st.st_size / 1024, 1)}
+
+    try:
+        with full_path.open("rb") as fh:
+            raw = fh.read(262_144)
+    except OSError:
+        return {"path": rel_posix, "lines": 0}
+
+    if b"\x00" in raw[:4096]:
+        return {"path": rel_posix, "binary": True}
+
+    text = raw.decode("utf-8", errors="ignore")
+    line_count = text.count("\n") + (1 if text and not text.endswith("\n") else 0)
+    entry: dict[str, Any] = {"path": rel_posix, "lines": line_count}
+
+    suffix = full_path.suffix.lower()
+    summary = ""
+    symbols: list[str] = []
+
+    if suffix in (".py", ".pyi"):
+        try:
+            tree = ast.parse(text)
+            doc = ast.get_docstring(tree) or ""
+            for ln in doc.splitlines():
+                if ln.strip():
+                    summary = _trim_summary(ln)
+                    break
+            private_helpers: list[str] = []
+            for node in tree.body:
+                if isinstance(node, ast.ClassDef):
+                    symbols.append(f"class {node.name}")
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if not node.name.startswith("_"):
+                        symbols.append(node.name)
+                    elif not node.name.startswith("__"):
+                        private_helpers.append(node.name)
+            if len(symbols) < 6 and private_helpers:
+                symbols.extend(private_helpers[: 6 - len(symbols)])
+        except SyntaxError:
+            pass
+    elif suffix in (".js", ".mjs", ".cjs", ".ts", ".tsx"):
+        for ln in text.splitlines()[:10]:
+            s = ln.strip()
+            if s.startswith(("//", "/*", "*")) and not s.startswith(("/* eslint", "// eslint", "// @ts-")):
+                cand = s.lstrip("/* ").rstrip("*/ ").strip()
+                if len(cand) >= 8:
+                    summary = _trim_summary(cand)
+                    break
+        seen_sym: set[str] = set()
+        for prefix, pat in JS_TS_SYMBOL_PATTERNS:
+            for m in pat.finditer(text):
+                label = f"{prefix}{m.group(1)}"
+                if label not in seen_sym:
+                    seen_sym.add(label)
+                    symbols.append(label)
+    elif suffix == ".go":
+        seen_sym = set()
+        for prefix, pat in GO_SYMBOL_PATTERNS:
+            for m in pat.finditer(text):
+                label = f"{prefix}{m.group(1)}"
+                if label not in seen_sym:
+                    seen_sym.add(label)
+                    symbols.append(label)
+    elif suffix == ".rs":
+        seen_sym = set()
+        for prefix, pat in RUST_SYMBOL_PATTERNS:
+            for m in pat.finditer(text):
+                label = f"{prefix}{m.group(1)}"
+                if label not in seen_sym:
+                    seen_sym.add(label)
+                    symbols.append(label)
+    elif suffix == ".md":
+        lines = text.splitlines()
+        idx = 0
+        if lines and lines[0].strip() == "---":
+            idx = 1
+            while idx < len(lines) and lines[idx].strip() != "---":
+                fm = lines[idx].strip()
+                if fm.lower().startswith("description:"):
+                    val = fm.split(":", 1)[1].strip().strip(">- '\"").strip()
+                    if val:
+                        summary = _trim_summary(val)
+                idx += 1
+            idx += 1
+        if not summary:
+            for ln in lines[idx : idx + 25]:
+                s = ln.strip()
+                if s.startswith("#"):
+                    heading = s.lstrip("#").strip()
+                    if heading:
+                        summary = _trim_summary(heading)
+                        break
+    elif suffix == ".json" and st.st_size <= 32_768 and full_path.name not in LOCKFILE_NAMES:
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                desc = obj.get("description")
+                if isinstance(desc, str) and desc.strip():
+                    summary = _trim_summary(desc)
+        except json.JSONDecodeError:
+            pass
+
+    if summary:
+        entry["summary"] = summary
+    if symbols:
+        entry["symbols"] = symbols[:max_symbols]
+    return entry
+
+
+def build_repo_map(root: Path, max_files: int = 80) -> dict[str, Any]:
+    """Generate a fast (<0.1s) panoramic skeleton of repo files, line counts, and top-level symbols."""
+    root = root.resolve()
+    all_files = _collect_workspace_files(root, max_files=4000, files_only=True)
+    ranked = sorted(all_files, key=_repo_map_priority)
+    selected_set = set(ranked[: max(1, max_files)])
+    ordered_selected = sorted(
+        selected_set,
+        key=lambda rel: (0 if _repo_map_priority(rel)[0] == 0 else 1, rel.lower()),
+    )
+    mapped_files = [_summarize_repo_file(root / rel, rel) for rel in ordered_selected]
+    small_repo_note = (
+        f"Small/medium repo ({len(all_files)} files): skip subagents/todo loops unless explicitly requested. "
+        if len(all_files) <= 60
+        else ""
+    )
+    return {
+        "total_files": len(all_files),
+        "shown_files": len(mapped_files),
+        "omitted_files_count": max(0, len(all_files) - len(mapped_files)),
+        "batch_read_hint": (
+            f"{small_repo_note}FASTEST READ PATH: Call `truth_verify_project` (`verify_project.py --read-files ...`) with "
+            "`read_files: [\"p1\", ...]` (4-6 files per batch, <=40KB/batch so host never truncates tool output) instead of 20+ single-file `read` turns."
+        ),
+        "files": mapped_files,
+    }
+
+
+def batch_read_workspace_files(
+    root: Path,
+    rel_paths: list[str],
+    *,
+    max_files: int = 8,
+    max_chars_per_file: int = 24_000,
+    max_total_chars: int = 40_000,
+) -> dict[str, Any]:
+    """Read workspace-relative text files in a single <0.05s call, capped at 40KB total so host tool runners never truncate JSON."""
+    root = root.resolve()
+    results: list[dict[str, Any]] = []
+    deferred_paths: list[str] = []
+    total_chars = 0
+
+    for idx, raw_p in enumerate(rel_paths):
+        if idx >= max(1, max_files):
+            deferred_paths.append(raw_p)
+            continue
+        clean = raw_p.strip().strip("`'\" ").replace("\\", "/").removeprefix("./").strip("/")
+        if not clean:
+            continue
+        try:
+            candidate = (root / clean).resolve()
+            inside = candidate.is_relative_to(root)
+        except (OSError, ValueError):
+            inside = False
+            candidate = root / "__invalid__"
+
+        if not inside:
+            results.append({"path": raw_p, "status": "blocked_outside_workspace"})
+            continue
+
+        rel_norm = candidate.relative_to(root).as_posix()
+        if _is_sensitive_or_ignored_rel_path(rel_norm):
+            results.append({"path": rel_norm, "status": "blocked_sensitive_or_ignored"})
+            continue
+        if not candidate.is_file():
+            results.append({"path": rel_norm, "status": "not_found"})
+            continue
+
+        try:
+            with candidate.open("rb") as fh:
+                raw_bytes = fh.read(max_chars_per_file * 4 + 4096)
+        except OSError as exc:
+            results.append({"path": rel_norm, "status": "read_error", "error": str(exc)})
+            continue
+
+        if b"\x00" in raw_bytes[:4096]:
+            results.append({"path": rel_norm, "status": "skipped_binary"})
+            continue
+
+        text = raw_bytes.decode("utf-8", errors="replace")
+        all_lines = text.splitlines()
+        numbered = "\n".join(f"{lno}: {ln}" for lno, ln in enumerate(all_lines, 1))
+        remaining_budget = max(0, max_total_chars - total_chars)
+        if remaining_budget < min(2_000, len(numbered)) and results:
+            deferred_paths.append(rel_norm)
+            continue
+
+        cap = min(max_chars_per_file, remaining_budget)
+        truncated = len(numbered) > cap
+        sliced = numbered[:cap]
+        total_chars += len(sliced)
+        results.append(
+            {
+                "path": rel_norm,
+                "status": "ok",
+                "total_lines": len(all_lines),
+                "truncated": truncated,
+                "content": sliced,
+            }
+        )
+
+    payload: dict[str, Any] = {
+        "files_requested": len(rel_paths),
+        "files_returned": len(results),
+        "total_chars": total_chars,
+        "files": results,
+    }
+    if deferred_paths:
+        payload["deferred_next_batch"] = deferred_paths
+    return payload
 
 
 def inspect_project_manifest(root: Path) -> dict[str, Any]:
@@ -273,7 +609,7 @@ def inspect_project_manifest(root: Path) -> dict[str, Any]:
                     py_deps.setdefault(parsed[0], parsed[1])
 
     if py_manifests or (root / "pytest.ini").is_file() or any(root.glob("*.py")) or (root / "tests").is_dir():
-        if py_manifests or any(root.rglob("*.py")):
+        if py_manifests or _has_python_files(root):
             ecosystems.append("python")
             python_info = {
                 "manifests": py_manifests,
@@ -379,6 +715,8 @@ def verify_project_claims(
     check_scripts: list[str] | None = None,
     check_deps: list[str] | None = None,
     draft_text: str | None = None,
+    include_repo_map: bool = False,
+    max_map_files: int = 80,
 ) -> dict[str, Any]:
     """ Deterministically verify project paths, scripts, dependencies, or a Markdown draft against `root`."""
     root = root.resolve()
@@ -543,7 +881,7 @@ def verify_project_claims(
                 seen_draft_paths.add(rel_p)
                 _verify_one_path(rel_p, "draft_text")
 
-    return {
+    report_out: dict[str, Any] = {
         "tool": "verify_project",
         "status": "ok" if not issues else "issues_found",
         "valid": len(issues) == 0,
@@ -554,6 +892,9 @@ def verify_project_claims(
         "issues": issues,
         "warnings": warnings,
     }
+    if include_repo_map:
+        report_out["repo_map"] = build_repo_map(root, max_files=max_map_files)
+    return report_out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -564,6 +905,9 @@ def main(argv: list[str] | None = None) -> int:
         description="Inspect workspace manifests and verify project paths, scripts, and dependencies."
     )
     parser.add_argument("--root", default=".", help="Workspace root directory (default: current directory).")
+    parser.add_argument("--repo-map", action="store_true", help="Include panoramic file, line-count & top-level symbol skeleton map (<0.1s).")
+    parser.add_argument("--max-map-files", type=int, default=80, help="Maximum files to include in --repo-map (default: 80).")
+    parser.add_argument("--read-files", nargs="*", default=[], help="Batch-read up to 15 workspace-relative text files in one <0.05s call (blocks .env/.local.json & outside paths).")
     parser.add_argument("--summary-only", action="store_true", help="Print only project manifest & tech-stack summary.")
     parser.add_argument("--check-paths", nargs="*", default=[], help="Verify repo-relative file/directory paths exist.")
     parser.add_argument("--check-scripts", nargs="*", default=[], help="Verify package.json / Makefile script names exist.")
@@ -576,8 +920,22 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"tool": "verify_project", "status": "error", "error": f"Root directory not found: {args.root}"}))
         return 1
 
-    if args.summary_only and not (args.check_paths or args.check_scripts or args.check_deps or args.markdown):
-        print(json.dumps(inspect_project_manifest(root), ensure_ascii=False, indent=2))
+    has_checks = bool(args.check_paths or args.check_scripts or args.check_deps or args.markdown)
+    if (args.summary_only or args.repo_map or args.read_files) and not has_checks:
+        if args.read_files and not (args.summary_only or args.repo_map):
+            only_read: dict[str, Any] = {
+                "tool": "verify_project",
+                "project_root": str(root),
+                "batch_read": batch_read_workspace_files(root, args.read_files),
+            }
+            print(json.dumps(only_read, ensure_ascii=False, indent=2))
+            return 0
+        summary_payload = inspect_project_manifest(root)
+        if args.repo_map:
+            summary_payload["repo_map"] = build_repo_map(root, max_files=args.max_map_files)
+        if args.read_files:
+            summary_payload["batch_read"] = batch_read_workspace_files(root, args.read_files)
+        print(json.dumps(summary_payload, ensure_ascii=False, indent=2))
         return 0
 
     draft_text: str | None = None
@@ -594,7 +952,11 @@ def main(argv: list[str] | None = None) -> int:
         check_scripts=args.check_scripts,
         check_deps=args.check_deps,
         draft_text=draft_text,
+        include_repo_map=args.repo_map,
+        max_map_files=args.max_map_files,
     )
+    if args.read_files:
+        report["batch_read"] = batch_read_workspace_files(root, args.read_files)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["valid"] else 1
 

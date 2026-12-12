@@ -1,6 +1,6 @@
 {
   "name": "cs-truth-guard",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "Practical verification toolchain for CS & software engineering projects on DeepSeek Harness (DSH): workspace manifest/script/path grounding, Python snippet & call-kwarg pre-check, CLI flag validator, and GitHub/PyPI/npm/URL checks.",
   "type": "module",
   "main": "./dsh/index.js",
@@ -28,7 +28,7 @@
   "dsh": {
     "id": "cs-truth-guard",
     "name": "CS & Engineering Truth Guard",
-    "version": "0.6.1",
+    "version": "0.7.0",
     "repo": "Yokiil/cs-truth-guard",
     "permissions": "只读工作区清单/路径核验、本地 Python/AST/CLI 自省子进程与公开注册表 (GitHub/PyPI/npm/URL/arXiv) HTTPS 核验",
     "bundle": {

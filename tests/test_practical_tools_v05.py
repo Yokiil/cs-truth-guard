@@ -1,4 +1,4 @@
-"""Cross-platform unit tests for cs-truth-guard (v0.6.1) practical engineering tools:
+"""Cross-platform unit tests for cs-truth-guard (v0.7.0) practical engineering tools:
 - verify_snippet.py (syntax, imports, 1-hop attributes, zero execution, markdown blocks)
 - verify_registry.py (github archived/stale/404, openalex, url SSRF blocks)
 - env_snapshot.py (compact snapshot collection & markdown rendering)
@@ -12,6 +12,8 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import ssl
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -130,6 +132,20 @@ class VerifySnippetTests(unittest.TestCase):
         good_res = verify_snippet.verify_python_code(good_code)
         self.assertTrue(good_res["valid"], msg=str(good_res["issues"]))
 
+    def test_lazy_env_discovery_skips_disk_scan_when_imports_exist_in_active_python(self) -> None:
+        with patch.object(
+            verify_snippet.py_inspect,
+            "discover_python_envs",
+            side_effect=AssertionError("discover_python_envs must NOT run when imports exist in active Python"),
+        ):
+            res = verify_snippet.verify_python_code("import json, pathlib\nx = json.dumps({'ok': True})\n")
+        self.assertTrue(res["valid"])
+
+        with patch.object(verify_snippet.py_inspect, "discover_python_envs", return_value=[]) as mock_disc:
+            miss = verify_snippet.verify_python_code("import ghost_mod_one_999\nimport ghost_mod_two_999\n")
+        self.assertFalse(miss["valid"])
+        self.assertEqual(mock_disc.call_count, 1)
+
 
 class VerifyProjectWorkspaceTests(unittest.TestCase):
     def test_polyglot_manifests_scripts_paths_deps_and_secret_env_isolation(self) -> None:
@@ -186,6 +202,35 @@ class VerifyProjectWorkspaceTests(unittest.TestCase):
             self.assertNotIn("api/v1/users", missing_path_names)  # REST route without file extension ignored
             self.assertNotIn("api/v2.0", missing_path_names)      # Numeric version segment ignored
             self.assertNotIn("src/auth/new_guard.ts", missing_path_names)  # exempted by "新建文件"
+
+            # Panoramic repo_map extracts line counts & top-level symbols while hiding .env and .local.json
+            (root / ".eval_models.local.json").write_text('{"api_key": "DO_NOT_LEAK"}\n', encoding="utf-8")
+            (root / "api" / "server.py").write_text(
+                '"""Core FastAPI server entrypoint."""\nclass AuthRouter:\n    pass\ndef start_server():\n    return True\n',
+                encoding="utf-8",
+            )
+            rmap = verify_project.build_repo_map(root)
+            mapped_paths = {f["path"] for f in rmap["files"]}
+            self.assertIn("api/server.py", mapped_paths)
+            self.assertIn("src/auth/jwt_helper.ts", mapped_paths)
+            self.assertNotIn(".env", mapped_paths)
+            self.assertNotIn(".eval_models.local.json", mapped_paths)
+            server_entry = next(f for f in rmap["files"] if f["path"] == "api/server.py")
+            self.assertEqual(server_entry["summary"], "Core FastAPI server entrypoint.")
+            self.assertIn("class AuthRouter", server_entry["symbols"])
+            self.assertIn("start_server", server_entry["symbols"])
+
+            # Batch multi-file reader reads full files with line numbers while blocking .env, .local.json & path traversal
+            bread = verify_project.batch_read_workspace_files(
+                root,
+                ["api/server.py", "src/auth/jwt_helper.ts", ".env", ".eval_models.local.json", "../outside.txt"],
+            )
+            by_path = {it["path"]: it for it in bread["files"]}
+            self.assertEqual(by_path["api/server.py"]["status"], "ok")
+            self.assertIn("2: class AuthRouter:", by_path["api/server.py"]["content"])
+            self.assertEqual(by_path[".env"]["status"], "blocked_sensitive_or_ignored")
+            self.assertEqual(by_path[".eval_models.local.json"]["status"], "blocked_sensitive_or_ignored")
+            self.assertEqual(by_path["../outside.txt"]["status"], "blocked_outside_workspace")
 
 
 class VerifyRegistryPracticalExtensionsTests(unittest.TestCase):
@@ -253,6 +298,50 @@ class VerifyRegistryPracticalExtensionsTests(unittest.TestCase):
         for url in blocked_targets:
             res = verify_registry.verify_url(url)
             self.assertEqual(res["status"], "blocked_or_invalid", msg=f"Failed to block {url}")
+
+    def test_ssl_verification_error_falls_back_to_os_curl_without_disabling_tls(self) -> None:
+        ssl_err = urllib.error.URLError(ssl.SSLCertVerificationError(1, "CERTIFICATE_VERIFY_FAILED"))
+        fake_curl_out = b'{"info":{"name":"pydantic","version":"2.11.0"},"releases":{}}\n__CS_TRUTH_GUARD_CURL_META__:200\t'
+        completed = subprocess.CompletedProcess(args=["curl"], returncode=0, stdout=fake_curl_out, stderr=b"")
+        with (
+            patch.object(verify_registry.urllib.request, "urlopen", side_effect=ssl_err),
+            patch.object(verify_registry, "_build_certifi_ssl_context", return_value=None),
+            patch.object(verify_registry, "_assert_public_http_url", return_value=None),
+            patch.object(verify_registry.shutil, "which", return_value="/usr/bin/curl"),
+            patch.object(verify_registry.subprocess, "run", return_value=completed) as mock_run,
+        ):
+            raw = verify_registry._http_get("https://pypi.org/pypi/pydantic/json")
+        self.assertEqual(json.loads(raw)["info"]["name"], "pydantic")
+        called_args = mock_run.call_args[0][0]
+        self.assertNotIn("-k", called_args)
+        self.assertNotIn("--insecure", called_args)
+
+    def test_github_403_rate_limit_falls_back_to_gh_api(self) -> None:
+        http_403 = urllib.error.HTTPError(
+            url="https://api.github.com/repos/Yokiil/cs-truth-guard",
+            code=403,
+            msg="rate limit exceeded",
+            hdrs=email.message.Message(),
+            fp=None,
+        )
+        gh_payload = {
+            "full_name": "Yokiil/cs-truth-guard",
+            "html_url": "https://github.com/Yokiil/cs-truth-guard",
+            "archived": False,
+            "disabled": False,
+            "stargazers_count": 12,
+            "default_branch": "main",
+            "pushed_at": "2026-12-12T00:00:00Z",
+            "license": {"spdx_id": "MIT"},
+        }
+        with (
+            patch.object(verify_registry, "_http_get", side_effect=http_403),
+            patch.object(verify_registry, "_gh_api_fetch_repo", return_value=gh_payload) as mock_gh,
+        ):
+            res = verify_registry.verify_github("Yokiil/cs-truth-guard")
+        self.assertEqual(res["status"], "found")
+        self.assertEqual(res["repository"]["full_name"], "Yokiil/cs-truth-guard")
+        self.assertEqual(mock_gh.call_count, 1)
 
 
 class EnvSnapshotAndCliFlagsTests(unittest.TestCase):

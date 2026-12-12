@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Python & AI library introspection utility for cs-deep-verify (v0.6.1).
+"""Deterministic Python & AI library introspection utility for cs-deep-verify (v0.7.0).
 
 Capabilities & Security Boundaries:
 - By default, isolates `sys.path` by removing the current working directory (CWD)
@@ -523,16 +523,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("targets", nargs="*", help="Dotted Python module/class/function paths to inspect.")
     args = parser.parse_args(argv)
 
-    sibling_envs = discover_python_envs()
+    cached_envs: list[dict[str, str]] | None = None
     output: dict[str, Any] = {}
     if args.env or (not args.targets and not args.ast):
-        output["environment"] = dump_env()
+        env_info = dump_env()
+        cached_envs = env_info.get("sibling_python_environments")
+        output["environment"] = env_info
     if args.ast:
         output["ast_inspections"] = [inspect_file_ast(p) for p in args.ast]
     if args.targets:
-        output["inspections"] = [
-            resolve_dotted(t, sibling_envs=sibling_envs, allow_cwd=args.allow_cwd) for t in args.targets
-        ]
+        inspections: list[dict[str, Any]] = []
+        for t in args.targets:
+            res = resolve_dotted(t, sibling_envs=cached_envs, allow_cwd=args.allow_cwd)
+            if cached_envs is None and res.get("status") == "not_installed_or_import_error":
+                cached_envs = discover_python_envs()
+            inspections.append(res)
+        output["inspections"] = inspections
 
     print(json.dumps(output, ensure_ascii=False, indent=2))
     return 0

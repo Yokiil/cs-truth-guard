@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Safe DeepSeek Harness (DSH) plugin installer & profile linker for cs-truth-guard (v0.6.1).
+    Safe DeepSeek Harness (DSH) plugin installer & profile linker for cs-truth-guard (v0.7.0).
 .DESCRIPTION
     Links or copies cs-truth-guard into `$HOME\.dsh\plugins\cs-truth-guard` and registers
     the bundle in DSH profiles (`desktop`, `web`, or custom profiles containing `package.json`),
