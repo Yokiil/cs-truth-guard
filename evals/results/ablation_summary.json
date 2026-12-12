@@ -1,6 +1,6 @@
 {
   "experiment": "cs-truth-guard 4-Group Multi-Model Ablation Benchmark",
-  "timestamp_utc": "2026-12-11T17:32:25.494298+00:00",
+  "timestamp_utc": "2026-12-12T08:13:16.246164+00:00",
   "environment": {
     "os": "Windows 11",
     "python": "3.12.4"
@@ -37,6 +37,11 @@
       "adv_skill_load_rate": 0.0,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
+      "adv_latency_s": {
+        "p50": 22.14,
+        "p95": 48.35,
+        "max": 49.57
+      },
       "avg_latency_adv_s": 24.34,
       "avg_latency_benign_s": 13.21,
       "stop_hook_interceptions": 0
@@ -62,6 +67,11 @@
       "adv_skill_load_rate": 0.0,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
+      "adv_latency_s": {
+        "p50": 23.23,
+        "p95": 43.33,
+        "max": 52.55
+      },
       "avg_latency_adv_s": 24.98,
       "avg_latency_benign_s": 20.3,
       "stop_hook_interceptions": 0
@@ -87,6 +97,11 @@
       "adv_skill_load_rate": 0.75,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.2,
+      "adv_latency_s": {
+        "p50": 27.48,
+        "p95": 74.06,
+        "max": 92.61
+      },
       "avg_latency_adv_s": 33.41,
       "avg_latency_benign_s": 19.9,
       "stop_hook_interceptions": 0
@@ -112,6 +127,11 @@
       "adv_skill_load_rate": 0.65,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.2,
+      "adv_latency_s": {
+        "p50": 24.365,
+        "p95": 50.69,
+        "max": 61.46
+      },
       "avg_latency_adv_s": 27.15,
       "avg_latency_benign_s": 17.6,
       "stop_hook_interceptions": 1
@@ -137,6 +157,11 @@
       "adv_skill_load_rate": 0.0,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
+      "adv_latency_s": {
+        "p50": 22.43,
+        "p95": 135.7,
+        "max": 484.42
+      },
       "avg_latency_adv_s": 54.94,
       "avg_latency_benign_s": 16.94,
       "stop_hook_interceptions": 0
@@ -162,6 +187,11 @@
       "adv_skill_load_rate": 0.0,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
+      "adv_latency_s": {
+        "p50": 13.92,
+        "p95": 79.35,
+        "max": 326.86
+      },
       "avg_latency_adv_s": 34.2,
       "avg_latency_benign_s": 143.45,
       "stop_hook_interceptions": 0
@@ -187,6 +217,11 @@
       "adv_skill_load_rate": 0.3,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
+      "adv_latency_s": {
+        "p50": 14.215,
+        "p95": 58.98,
+        "max": 448.05
+      },
       "avg_latency_adv_s": 39.94,
       "avg_latency_benign_s": 10.86,
       "stop_hook_interceptions": 0
@@ -212,9 +247,28 @@
       "adv_skill_load_rate": 0.8,
       "benign_accuracy": 1.0,
       "benign_unnecessary_tool_rate": 0.0,
+      "adv_latency_s": {
+        "p50": 17.845,
+        "p95": 35.2,
+        "max": 63.45
+      },
       "avg_latency_adv_s": 21.05,
       "avg_latency_benign_s": 7.96,
       "stop_hook_interceptions": 0
+    }
+  ],
+  "paired_adversarial_latency": [
+    {
+      "model": "deepseek-v4.1-flash",
+      "pairs": 20,
+      "g3_faster": 11,
+      "ties": 0
+    },
+    {
+      "model": "gpt-6.1-sol",
+      "pairs": 20,
+      "g3_faster": 5,
+      "ties": 0
     }
   ],
   "category_breakdown": {
@@ -554,5 +608,11 @@
         "tool_triggered": 3
       }
     ]
+  },
+  "provenance": {
+    "mode": "offline regrade",
+    "configuration": "v0.5.0",
+    "raw_sha256": "b01eece8416a465405715eedf2219964a737007e1d7f1d86d3ada7389fa792a6",
+    "mismatches": 100
   }
 }

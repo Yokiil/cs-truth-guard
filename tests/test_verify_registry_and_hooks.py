@@ -380,6 +380,11 @@ class StopGuardEvidenceBindingTests(unittest.TestCase):
             self.assertEqual(out["decision"], "continue")
             self.assertIn("2401.12345", out["reason"])
 
+    def test_gate_blocks_confirmed_arity_error_only(self) -> None:
+        check = stop_guard._check_engineering_code_and_project_claims
+        self.assertTrue(check("```python\nimport json; json.dumps()\n```", workspace_root=None))
+        self.assertEqual(check("```python\nimport json; json.dumps(**options)\n```", workspace_root=None), [])
+
     def test_engineering_stop_gate_catches_broken_python_blocks_and_fake_project_scripts(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp) / "project"

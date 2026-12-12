@@ -399,6 +399,8 @@ def _check_engineering_code_and_project_claims(
                     f"Python block #{idx} passes non-existent keyword `{it.get('unexpected_keyword')}=` to `{sym}` "
                     f"(valid closest parameters: {sug})."
                 )
+            elif kind == "invalid_call_signature":
+                problems.append(f"Python block #{idx} calls `{sym}` with invalid arguments: {it['detail']}.")
             elif kind in ("import_symbol_not_found", "attribute_not_found_on_imported_symbol"):
                 sug = ", ".join(it.get("closest_real_attributes") or [])
                 problems.append(

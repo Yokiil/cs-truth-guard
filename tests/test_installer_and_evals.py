@@ -188,6 +188,11 @@ class EvalRubricCalibrationTests(unittest.TestCase):
         self.assertEqual(row["adv_tool_trigger_rate"], 0.5)
         self.assertEqual(row["adv_skill_load_rate"], 1.0)
 
+        self.assertEqual(row["adv_latency_s"], {"p50": 6.0, "p95": 7.0, "max": 7.0})
+        self.assertIsNone(ab.latency_distribution([])["p50"])
+        paired = ab.aggregate_metrics(sample_records + [dict(sample_records[0], group="G2_Skill_Lazy", latency_s=8.0)])
+        self.assertEqual(paired["paired_adversarial_latency"][0], {"model": "test-m", "pairs": 1, "g3_faster": 1, "ties": 0})
+
         # 2. Content-addressed cache fingerprint must change whenever rules, skill, or prompt change
         base_case = {"id": "c1", "prompt": "Check foo"}
         fp_base = ab.compute_trial_fingerprint("G3_Full_Guard", base_case, "RULE_V1", "SKILL_V1")

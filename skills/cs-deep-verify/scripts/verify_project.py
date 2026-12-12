@@ -419,10 +419,10 @@ def _summarize_repo_file(full_path: Path, rel_posix: str, max_symbols: int = 12)
     return entry
 
 
-def build_repo_map(root: Path, max_files: int = 80) -> dict[str, Any]:
-    """Generate a fast (<0.1s) panoramic skeleton of repo files, line counts, and top-level symbols."""
+def build_repo_map(root: Path, max_files: int = 80, *, files: list[str] | None = None) -> dict[str, Any]:
+    """Generate a ranked skeleton of repo files, line counts, and top-level symbols."""
     root = root.resolve()
-    all_files = _collect_workspace_files(root, max_files=4000, files_only=True)
+    all_files = files if files is not None else _collect_workspace_files(root, files_only=True)
     ranked = sorted(all_files, key=_repo_map_priority)
     selected_set = set(ranked[: max(1, max_files)])
     ordered_selected = sorted(
@@ -441,7 +441,7 @@ def build_repo_map(root: Path, max_files: int = 80) -> dict[str, Any]:
         "omitted_files_count": max(0, len(all_files) - len(mapped_files)),
         "batch_read_hint": (
             f"{small_repo_note}FASTEST READ PATH: Call `truth_verify_project` (`verify_project.py --read-files ...`) with "
-            "`read_files: [\"p1\", ...]` (4-6 files per batch, <=40KB/batch so host never truncates tool output) instead of 20+ single-file `read` turns."
+            "`read_files: [\"p1\", ...]` (up to 8 files and 40,000 content characters per batch) instead of 20+ single-file `read` turns."
         ),
         "files": mapped_files,
     }
@@ -455,7 +455,7 @@ def batch_read_workspace_files(
     max_chars_per_file: int = 24_000,
     max_total_chars: int = 40_000,
 ) -> dict[str, Any]:
-    """Read workspace-relative text files in a single <0.05s call, capped at 40KB total so host tool runners never truncate JSON."""
+    """Read up to 8 files with a default budget of 40,000 numbered content characters."""
     root = root.resolve()
     results: list[dict[str, Any]] = []
     deferred_paths: list[str] = []
@@ -531,7 +531,7 @@ def batch_read_workspace_files(
     return payload
 
 
-def inspect_project_manifest(root: Path) -> dict[str, Any]:
+def inspect_project_manifest(root: Path, *, files: list[str] | None = None) -> dict[str, Any]:
     """Extract declared dependencies, scripts, package managers, and env template keys."""
     root = root.resolve()
     ecosystems: list[str] = []
@@ -608,14 +608,18 @@ def inspect_project_manifest(root: Path) -> dict[str, Any]:
                 if parsed:
                     py_deps.setdefault(parsed[0], parsed[1])
 
-    if py_manifests or (root / "pytest.ini").is_file() or any(root.glob("*.py")) or (root / "tests").is_dir():
-        if py_manifests or _has_python_files(root):
-            ecosystems.append("python")
-            python_info = {
-                "manifests": py_manifests,
-                "dependencies": py_deps,
-                "scripts": py_scripts,
-            }
+    has_python = bool(py_manifests)
+    if not has_python and files is not None:
+        has_python = any(f.endswith(".py") for f in files)
+    elif not has_python and ((root / "pytest.ini").is_file() or any(root.glob("*.py")) or (root / "tests").is_dir()):
+        has_python = _has_python_files(root)
+    if has_python:
+        ecosystems.append("python")
+        python_info = {
+            "manifests": py_manifests,
+            "dependencies": py_deps,
+            "scripts": py_scripts,
+        }
 
     # 3. Go (`go.mod`)
     gomod_path = root / "go.mod"
@@ -720,7 +724,8 @@ def verify_project_claims(
 ) -> dict[str, Any]:
     """ Deterministically verify project paths, scripts, dependencies, or a Markdown draft against `root`."""
     root = root.resolve()
-    manifest = inspect_project_manifest(root)
+    indexed = _collect_workspace_files(root, files_only=True) if include_repo_map else None
+    manifest = inspect_project_manifest(root, files=indexed)
     issues: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
@@ -729,7 +734,11 @@ def verify_project_claims(
     def _get_files() -> list[str]:
         nonlocal workspace_files
         if workspace_files is None:
-            workspace_files = _collect_workspace_files(root)
+            if indexed is None:
+                workspace_files = _collect_workspace_files(root)
+            else:
+                dirs = {d.as_posix() for f in indexed for d in Path(f).parents if d != Path(".")}
+                workspace_files = sorted(dirs.union(indexed))
         return workspace_files
 
     def _verify_one_path(rel_str: str, source: str = "explicit") -> dict[str, Any]:
@@ -893,7 +902,7 @@ def verify_project_claims(
         "warnings": warnings,
     }
     if include_repo_map:
-        report_out["repo_map"] = build_repo_map(root, max_files=max_map_files)
+        report_out["repo_map"] = build_repo_map(root, max_files=max_map_files, files=indexed)
     return report_out
 
 
@@ -905,9 +914,9 @@ def main(argv: list[str] | None = None) -> int:
         description="Inspect workspace manifests and verify project paths, scripts, and dependencies."
     )
     parser.add_argument("--root", default=".", help="Workspace root directory (default: current directory).")
-    parser.add_argument("--repo-map", action="store_true", help="Include panoramic file, line-count & top-level symbol skeleton map (<0.1s).")
+    parser.add_argument("--repo-map", action="store_true", help="Include panoramic file, line-count & top-level symbol skeleton map.")
     parser.add_argument("--max-map-files", type=int, default=80, help="Maximum files to include in --repo-map (default: 80).")
-    parser.add_argument("--read-files", nargs="*", default=[], help="Batch-read up to 15 workspace-relative text files in one <0.05s call (blocks .env/.local.json & outside paths).")
+    parser.add_argument("--read-files", nargs="*", default=[], help="Batch-read up to 8 workspace-relative text files per call (blocks .env/.local.json & outside paths).")
     parser.add_argument("--summary-only", action="store_true", help="Print only project manifest & tech-stack summary.")
     parser.add_argument("--check-paths", nargs="*", default=[], help="Verify repo-relative file/directory paths exist.")
     parser.add_argument("--check-scripts", nargs="*", default=[], help="Verify package.json / Makefile script names exist.")
@@ -930,9 +939,10 @@ def main(argv: list[str] | None = None) -> int:
             }
             print(json.dumps(only_read, ensure_ascii=False, indent=2))
             return 0
-        summary_payload = inspect_project_manifest(root)
+        indexed = _collect_workspace_files(root, files_only=True) if args.repo_map else None
+        summary_payload = inspect_project_manifest(root, files=indexed)
         if args.repo_map:
-            summary_payload["repo_map"] = build_repo_map(root, max_files=args.max_map_files)
+            summary_payload["repo_map"] = build_repo_map(root, max_files=args.max_map_files, files=indexed)
         if args.read_files:
             summary_payload["batch_read"] = batch_read_workspace_files(root, args.read_files)
         print(json.dumps(summary_payload, ensure_ascii=False, indent=2))

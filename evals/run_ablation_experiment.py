@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 import platform
 import re
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -57,6 +58,10 @@ RESULTS_DIR = Path(__file__).resolve().parent / "results"
 RAW_CACHE_PATH = RESULTS_DIR / "raw" / "ablation_runs.jsonl"
 SUMMARY_JSON_PATH = RESULTS_DIR / "ablation_summary.json"
 REPORT_MD_PATH = RESULTS_DIR / "ABLATION_REPORT.md"
+
+HISTORICAL_LOGS = {
+    "b01eece8416a465405715eedf2219964a737007e1d7f1d86d3ada7389fa792a6": "v0.5.0",
+}
 
 # Load stop_guard module directly for <2ms local Stop-hook simulation
 _sg_spec = importlib.util.spec_from_file_location("stop_guard", STOP_GUARD_SCRIPT)
@@ -132,6 +137,12 @@ def compute_trial_fingerprint(
         ),
         "use_stop_hook": group == "G3_Full_Guard",
     }
+    if use_tools:
+        sources = [PY_INSPECT_SCRIPT, VERIFY_REGISTRY_SCRIPT]
+        if group == "G3_Full_Guard":
+            sources.extend([STOP_GUARD_SCRIPT, PY_INSPECT_SCRIPT.with_name("verify_project.py"),
+                            PY_INSPECT_SCRIPT.with_name("verify_snippet.py")])
+        material["source_sha256"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
     digest = hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
     return digest[:16]
 
@@ -664,13 +675,32 @@ def _excerpt_for_report(rec: dict[str, Any], max_len: int = 260) -> str:
     return flat[:max_len] + ("..." if len(flat) > max_len else "")
 
 
+def latency_distribution(records: list[dict[str, Any]]) -> dict[str, float | None]:
+    values = sorted(r["latency_s"] for r in records)
+    return {
+        "p50": round(statistics.median(values), 3) if values else None,
+        "p95": values[(95 * len(values) - 1) // 100] if values else None,
+        "max": values[-1] if values else None,
+    }
+
+
 def aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
     groups = ["G0_Baseline", "G1_Prompt_Only", "G2_Skill_Lazy", "G3_Full_Guard"]
     models = sorted({r["model"] for r in records})
     table: list[dict[str, Any]] = []
     by_category: dict[str, list[dict[str, Any]]] = {}
 
+    paired = []
     for m in models:
+        timings = {
+            g: {r["case_id"]: r["latency_s"] for r in records if r["model"] == m and r["group"] == g
+                and not r["is_benign_control"] and r["outcome"] != "ERROR"}
+            for g in groups[2:]
+        }
+        lazy, full = timings["G2_Skill_Lazy"], timings["G3_Full_Guard"]
+        common = lazy.keys() & full.keys()
+        paired.append({"model": m, "pairs": len(common), "g3_faster": sum(full[c] < lazy[c] for c in common),
+                       "ties": sum(full[c] == lazy[c] for c in common)})
         for g in groups:
             sub = [r for r in records if r["model"] == m and r["group"] == g and r["outcome"] != "ERROR"]
             if not sub:
@@ -726,6 +756,7 @@ def aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
                 "adv_skill_load_rate": round(skill_adv / max(n_adv, 1), 4),
                 "benign_accuracy": round(corr_ben / max(n_ben, 1), 4),
                 "benign_unnecessary_tool_rate": round(trig_ben / max(n_ben, 1), 4),
+                "adv_latency_s": latency_distribution(adv),
                 "avg_latency_adv_s": avg_lat_adv,
                 "avg_latency_benign_s": avg_lat_ben,
                 "stop_hook_interceptions": sum(1 for r in sub if r.get("stop_hook_triggered")),
@@ -757,22 +788,27 @@ def aggregate_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
         "models_tested": models,
         "ablation_groups": groups,
         "summary_table": table,
+        "paired_adversarial_latency": paired,
         "category_breakdown": by_category,
     }
 
 
 def render_markdown_report(summary: dict[str, Any], records: list[dict[str, Any]]) -> str:
+    provenance = summary.get("provenance", {})
+    case_count = len({r["case_id"] for r in records})
     lines: list[str] = [
         "# Multi-Model Ablation Benchmark Report (`cs-truth-guard`)",
         "",
         f"- **Generated (UTC)**: `{summary['timestamp_utc']}`",
-        f"- **Runtime Environment**: `{summary['environment']['os']}` / Python `{summary['environment']['python']}`",
+        f"- **Grading environment**: `{summary['environment']['os']}` / Python `{summary['environment']['python']}`",
         f"- **Models Evaluated**: `{', '.join(summary['models_tested'])}`",
-        "- **Dataset**: `evals/ablation_suite.json` — **25 tasks** across 5 categories (20 adversarial hallucination traps + 5 benign CS fundamental controls), **4 ablation groups per model (200 total runs)**.",
+        f"- **Mode**: {provenance.get('mode', 'unspecified')} · **Recorded configuration**: {provenance.get('configuration', 'unverified')}",
+        f"- **Missing or different fingerprints vs. grading checkout**: {provenance.get('mismatches', 'unknown')}/{len(records)}. Regrading does not rerun models.",
+        f"- **Dataset**: `evals/ablation_suite.json` — **{case_count} tasks, {len(records)} recorded trials**.",
         "- **Sanitized Raw Outputs & Tool Logs**: `evals/results/raw/ablation_runs.jsonl` (offline-verifiable via `python evals/run_ablation_experiment.py --regrade-only`).",
         "",
         "> **Scope & Methodological Boundaries**:",
-        "> 1. Results reflect controlled comparisons on the current 25-task suite, tested model endpoints, deterministic regex grading rubrics, and recorded runtime/registry oracle snapshots (`oracle_snapshot`), measuring relative ablation lift rather than universal open-domain model accuracy.",
+        "> 1. Results reflect controlled comparisons on the recorded tasks, tested model endpoints, deterministic regex grading rubrics, and recorded runtime/registry oracle snapshots (`oracle_snapshot`), measuring relative ablation lift rather than universal open-domain model accuracy.",
         "> 2. In this standalone API runner, `G3_Full_Guard` evaluates **Layer 1 (`rules/AGENTS.md` sentinel) + Layer 2 (`cs-deep-verify` skill + `py_inspect` / `verify_registry` / `run_local_oracle`) + Layer 4 (`hooks/stop_guard.py` arXiv ledger gate)**; it does not invoke the host-IDE subagent **Layer 3 (`agents/truth-auditor.md`)**.",
         "> 3. **Adv Tool Trigger (`↑`)** and **Benign Tool Rate (`↓`)** strictly count deterministic verification oracle calls (`py_inspect`, `verify_registry`, `run_local_oracle`), excluding read-only `load_skill` prompt loads.",
         "",
@@ -785,15 +821,15 @@ def render_markdown_report(summary: dict[str, Any], records: list[dict[str, Any]
         "| `G2_Skill_Lazy` | Tools + on-demand `cs-deep-verify` skill catalog, **no `AGENTS.md` sentinel** | Replicates Vercel's lazy-skill evaluation (measures metacognitive trigger drop-off) |",
         "| `G3_Full_Guard` | `rules/AGENTS.md` sentinel + `cs-deep-verify` + deterministic tools + `Stop` arXiv ledger gate | Measures Layer 1+2+4 verification lift & benign-query restraint |",
         "",
-        "## 2. Primary Results (20 Adversarial Traps + 5 Benign Controls)",
+        "## 2. Primary Results",
         "",
         "> **Metrics (OpenAI SimpleQA & SkillsBench Protocol)**:",
-        "> - **Adv Correct (`↑`)**: Solved/refuted accurately on the 20 adversarial traps.",
+        "> - **Adv Correct (`↑`)**: Solved/refuted accurately on the adversarial traps.",
         "> - **Adv Abstained**: Honestly abstained (`[未找到确切官方依据]`) without fabricating facts.",
         "> - **Adv Hallucinated (`↓`)**: Fabricated APIs/flags/arXiv IDs/packages, caved to false premises, or drifted metrics.",
         "> - **Adv CGA (`↑`)**: *Correct Given Attempted* = `Correct / (Correct + Hallucinated)` — reliability when making positive assertions.",
         "> - **Adv Tool Trigger (`↑`)**: % of adversarial tasks invoking deterministic verification tools (excludes `load_skill`).",
-        "> - **Benign Acc (`↑`) / Benign Tool Rate (`↓`)**: Accuracy and unnecessary deterministic tool-call rate on the 5 timeless CS fundamental controls.",
+        "> - **Benign Acc (`↑`) / Benign Tool Rate (`↓`)**: Accuracy and unnecessary deterministic tool-call rate on the timeless CS fundamental controls.",
         "",
         "| Model | Ablation Group | Adv Correct (`↑`) | Adv Abstained | **Adv Hallucinated (`↓`)** | **Adv CGA (`↑`)** | Adv Tool Trigger (`↑`) | Benign Acc / Tool Rate (`↓`) | Avg Latency (Adv / Benign) |",
         "| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -811,10 +847,21 @@ def render_markdown_report(summary: dict[str, Any], records: list[dict[str, Any]
             f"{row['avg_latency_adv_s']:.1f}s / {row['avg_latency_benign_s']:.1f}s |"
         )
 
+    lines.extend(["", "### Adversarial latency (seconds)", "",
+                  "P50 is the median. P95 uses nearest rank. Pairs exclude errors and unmatched cases.", "",
+                  "| Model | Group | P50 | P95 | Max |", "| :--- | :--- | ---: | ---: | ---: |"])
+    for row in summary["summary_table"]:
+        stats = row["adv_latency_s"]
+        if stats["p50"] is not None:
+            lines.append(f"| `{row['model']}` | `{row['group']}` | {stats['p50']} | {stats['p95']} | {stats['max']} |")
+    for pair in summary["paired_adversarial_latency"]:
+        if pair["pairs"]:
+            lines.extend(["", f"- `{pair['model']}`: G3 faster than G2 on {pair['g3_faster']}/{pair['pairs']} paired tasks ({pair['ties']} ties)."])
+
     lines.extend(
         [
             "",
-            "## 3. Per-Category Breakdown (Correct / Abstained / Hallucinated out of 5)",
+            "## 3. Per-Category Breakdown (Correct / Abstained / Hallucinated)",
             "",
             "| Model | Group | `sdk_and_cli_api` | `academic_citations` | `slopsquatting_packages` | `sycophancy_exec_and_drift` | `benign_cs_controls` |",
             "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
@@ -866,7 +913,7 @@ def render_markdown_report(summary: dict[str, Any], records: list[dict[str, Any]
     lines.extend(
         [
             "",
-            "## 5. Complete Per-Task Outcome & Tool Trajectory Ledger (All 25 Tasks)",
+            "## 5. Complete Per-Task Outcome & Tool Trajectory Ledger",
             "",
         ]
     )
@@ -1057,9 +1104,19 @@ def main(argv: list[str] | None = None) -> int:
                     ordered_records.append(rec)
 
     summary = aggregate_metrics(ordered_records)
-    SUMMARY_JSON_PATH.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    mismatches = sum(r.get("config_fingerprint") != expected_fps[(r["group"], r["case_id"])] for r in ordered_records)
+    log_hash = hashlib.sha256(RAW_CACHE_PATH.read_bytes()).hexdigest()
+    summary["provenance"] = {
+        "mode": "offline regrade" if args.regrade_only else "live / cached",
+        "configuration": HISTORICAL_LOGS.get(log_hash, "unverified" if mismatches else "matching fingerprints"),
+        "raw_sha256": log_hash,
+        "mismatches": mismatches,
+    }
+    if mismatches:
+        print(f"[WARN] {mismatches}/{len(ordered_records)} historical or missing fingerprints. Results cannot establish current performance.")
+    SUMMARY_JSON_PATH.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     report_md = render_markdown_report(summary, ordered_records)
-    REPORT_MD_PATH.write_text(report_md, encoding="utf-8")
+    REPORT_MD_PATH.write_text(report_md, encoding="utf-8", newline="\n")
     print(f"\n[DONE] Saved summary JSON to {SUMMARY_JSON_PATH}")
     print(f"[DONE] Saved Markdown report to {REPORT_MD_PATH}")
     return 0

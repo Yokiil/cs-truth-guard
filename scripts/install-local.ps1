@@ -63,7 +63,7 @@ function Remove-TargetSafely([bool]$AllowForceRealDir) {
     }
 
     if (Test-IsReparsePoint $TargetDir) {
-        cmd /c rmdir "$TargetDir" | Out-Null
+        [System.IO.Directory]::Delete($TargetDir, $false)
         if (Test-Path -LiteralPath $TargetDir) {
             throw "Failed to unlink reparse point at $TargetDir"
         }

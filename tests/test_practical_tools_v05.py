@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
+import io
 import email.message
 import importlib.util
 import json
@@ -59,8 +61,14 @@ class VerifySnippetTests(unittest.TestCase):
             "s = json.dumps(list(d))\n"
         )
         res = verify_snippet.verify_python_code(code)
-        self.assertTrue(res["valid"])
         self.assertEqual(res["issues"], [])
+        # Some CPython versions do not expose the deque constructor signature.
+        if res["unresolved"]:
+            self.assertEqual([r["symbol"] for r in res["unresolved"]], ["collections.deque"])
+            self.assertEqual(res["status"], "partially_verified")
+            self.assertIsNone(res["valid"])
+        else:
+            self.assertTrue(res["valid"])
 
     def test_catches_syntax_error_with_line(self) -> None:
         res = verify_snippet.verify_python_code("def broken_fn(x:\n    return x\n")
@@ -130,7 +138,54 @@ class VerifySnippetTests(unittest.TestCase):
             "json.dumps({'a': 1}, cls=CustomEnc, extra_flag=False)\n"
         )
         good_res = verify_snippet.verify_python_code(good_code)
-        self.assertTrue(good_res["valid"], msg=str(good_res["issues"]))
+        self.assertEqual(good_res["issues"], [])
+        self.assertIsNone(good_res["valid"])
+        self.assertEqual(good_res["status"], "partially_verified")
+        self.assertIn("forwarded_keywords_unresolved", [r["reason"] for r in good_res["unresolved"]])
+
+    def test_required_positional_and_nested_import_calls(self) -> None:
+        for code, kind in [
+            ("import json; json.dumps()", "invalid_call_signature"),
+            ("from math import log; log(1, 2, 3, 4)", "invalid_call_signature"),
+            ("import os as o; o.path.join('x', invalid=True)", "invalid_call_keyword_argument"),
+            ("import json; json.dumps(1, obj=2)", "invalid_call_signature"),
+        ]:
+            with self.subTest(code=code):
+                result = verify_snippet.verify_python_code(code)
+                self.assertIs(result["valid"], False)
+                self.assertEqual(result["issues"][0]["kind"], kind)
+        self.assertTrue(verify_snippet.verify_python_code("import math; math.log(8, 2)")["valid"])
+
+    def test_static_signature_binding_and_os_path(self) -> None:
+        with patch.object(verify_snippet, "_resolve_live_object_isolated", side_effect=AssertionError):
+            bad = verify_snippet.verify_python_code("import json; json.dumps()", pure_static=True)
+            self.assertEqual(bad["issues"][0]["kind"], "invalid_call_signature")
+            good = verify_snippet.verify_python_code("import os; os.path.join('a', 'b')", pure_static=True)
+            self.assertEqual(good["issues"], [])
+
+    def test_incomplete_coverage_and_error_precedence(self) -> None:
+        result = verify_snippet.verify_python_code("import json; json.dumps(1); json.dumps(**options)")
+        self.assertIsNone(result["valid"])
+        self.assertEqual(result["status"], "partially_verified")
+        self.assertEqual(result["coverage"], {"calls_detected": 2, "calls_checked": 1, "calls_unresolved": 1})
+        self.assertEqual(result["unresolved"][0]["reason"], "dynamic_argument_unpacking")
+        with patch.object(verify_snippet, "_resolve_live_object_isolated", return_value=None):
+            result = verify_snippet.verify_python_code("import json; json.dumps(1)")
+            self.assertEqual(result["status"], "unknown")
+            self.assertIsNone(result["valid"])
+            self.assertEqual(result["checked_calls_count"], 0)
+        mixed = verify_snippet.verify_python_code("import json; json.dumps(); json.dumps(*args)")
+        self.assertIs(mixed["valid"], False)
+        self.assertEqual(mixed["coverage"]["calls_unresolved"], 1)
+
+    def test_cli_markdown_exit_codes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "draft.md"
+            for calls, expected, rc in [([], None, 2), (["1"], True, 0), (["1", "**opts"], None, 2), (["", "**opts"], False, 1)]:
+                path.write_text("".join(f"```python\nimport json; json.dumps({args})\n```\n" for args in calls), encoding="utf8")
+                with redirect_stdout(io.StringIO()) as buf:
+                    self.assertEqual(verify_snippet.main(["--markdown", str(path)]), rc)
+                self.assertIs(json.loads(buf.getvalue())["all_valid"], expected)
 
     def test_lazy_env_discovery_skips_disk_scan_when_imports_exist_in_active_python(self) -> None:
         with patch.object(
@@ -148,6 +203,28 @@ class VerifySnippetTests(unittest.TestCase):
 
 
 class VerifyProjectWorkspaceTests(unittest.TestCase):
+    def test_map_reuses_index_for_manifest_and_suggestions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "main.py").write_text("pass", encoding="utf8")
+            for extra in [[], ["--check-paths", "man.py"]]:
+                with patch.object(verify_project, "_collect_workspace_files", wraps=verify_project._collect_workspace_files) as scan:
+                    with redirect_stdout(io.StringIO()) as buf:
+                        verify_project.main(["--root", tmp, "--repo-map", *extra])
+                    scan.assert_called_once()
+                    result = json.loads(buf.getvalue())
+                    self.assertEqual(result["repo_map"]["shown_files"], 1)
+                    self.assertIn("python", result.get("manifest", result)["ecosystems"])
+
+    def test_batch_limit_defers_ninth_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [f"{i}.py" for i in range(9)]
+            for name in paths:
+                (Path(tmp) / name).write_text("pass", encoding="utf8")
+            batch = verify_project.batch_read_workspace_files(Path(tmp), paths)
+            self.assertEqual(batch["files_returned"], 8)
+            self.assertEqual(batch["deferred_next_batch"], ["8.py"])
+
     def test_polyglot_manifests_scripts_paths_deps_and_secret_env_isolation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

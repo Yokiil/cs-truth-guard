@@ -209,6 +209,13 @@ test('DSH Cordis plugin v0.7.0 registers 6 engineering tools, skill, /truth comm
   assert.equal(kwRes.issues[0].unexpected_keyword, 'capture');
   assert.ok(kwRes.issues[0].closest_valid_parameters.includes('capture_output'));
 
+  const unknown = await mock.registeredTools.get('truth_verify_snippet').execute({
+    code: 'import json; json.dumps(**opts)',
+  });
+  assert.equal(unknown.valid, null);
+  assert.equal(unknown.status, 'unknown');
+  assert.equal(unknown.coverage.calls_unresolved, 1);
+
   // 4. Python introspection
   const inspectRes = await mock.registeredTools.get('truth_inspect_python').execute({
     symbol: 'json.dumps',

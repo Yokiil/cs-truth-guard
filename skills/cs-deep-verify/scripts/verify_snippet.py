@@ -33,6 +33,8 @@ import importlib
 import importlib.machinery
 import importlib.util
 import inspect
+from functools import cache
+import os
 import json
 from pathlib import Path
 import re
@@ -71,6 +73,8 @@ def extract_markdown_python_blocks(md_text: str) -> list[str]:
 
 def _static_find_spec(dotted_module: str, search_paths: list[str]) -> importlib.machinery.ModuleSpec | None:
     """Locate a module spec along explicit search_paths without importing parent packages if possible."""
+    if dotted_module == "os.path":
+        dotted_module = os.path.__name__
     parts = dotted_module.split(".")
     if parts[0] in sys.builtin_module_names:
         return importlib.machinery.ModuleSpec(parts[0], None)
@@ -167,24 +171,30 @@ def _static_callable_spec_from_py_file(
     if target_fn is None:
         return None
 
-    fn_args = target_fn.args
-    posonly = [a.arg for a in getattr(fn_args, "posonlyargs", [])]
-    normal = [a.arg for a in fn_args.args]
-    kwonly = [a.arg for a in fn_args.kwonlyargs]
-    all_pos = posonly + normal
-
-    strip_first = is_method_on_class and not is_staticmethod and (method_name is None or is_classmethod)
-    effective_pos = all_pos[1:] if (strip_first and all_pos) else all_pos
-    effective_normal = normal[1:] if (strip_first and not posonly and normal) else normal
-
+    # Build an inspect.Signature without evaluating defaults or annotations.
+    # Unknown decorators can change a callable's public signature.
+    if any(not isinstance(d, ast.Name) or d.id not in {"classmethod", "staticmethod"}
+           for d in target_fn.decorator_list):
+        return None
+    args = target_fn.args
+    param = inspect.Parameter
+    params = []
+    positional = args.posonlyargs + args.args
+    required = len(positional) - len(args.defaults)
+    for i, arg in enumerate(positional):
+        kind = param.POSITIONAL_ONLY if i < len(args.posonlyargs) else param.POSITIONAL_OR_KEYWORD
+        params.append(param(arg.arg, kind, default=param.empty if i < required else Ellipsis))
+    if args.vararg:
+        params.append(param(args.vararg.arg, param.VAR_POSITIONAL))
+    for arg, default in zip(args.kwonlyargs, args.kw_defaults):
+        params.append(param(arg.arg, param.KEYWORD_ONLY, default=param.empty if default is None else Ellipsis))
+    if args.kwarg:
+        params.append(param(args.kwarg.arg, param.VAR_KEYWORD))
+    if is_method_on_class and not is_staticmethod and (method_name is None or is_classmethod) and positional:
+        params.pop(0)
     return {
-        "has_var_keyword": fn_args.kwarg is not None,
-        "has_var_positional": fn_args.vararg is not None,
-        "accepted_keywords": set(effective_normal) | set(kwonly),
-        "all_positional_names": effective_pos,
-        "posonly_names": set(posonly[1:] if (strip_first and posonly) else posonly),
         "is_unbound_instance_method": is_method_on_class and method_name is not None and not is_staticmethod and not is_classmethod,
-        "signature": f"({', '.join(effective_pos + (['*' + fn_args.vararg.arg] if fn_args.vararg else (['*'] if kwonly else [])) + kwonly + (['**' + fn_args.kwarg.arg] if fn_args.kwarg else []))})",
+        "signature": inspect.Signature(params),
     }
 
 
@@ -364,6 +374,10 @@ def verify_python_code(
         )
         return "missing"
 
+    @cache
+    def _exports(path: Path) -> set[str] | None:
+        return _static_exports_from_py_file(path)
+
     def _check_symbol_on_target(parent_dotted: str, attr_name: str, lineno: int, origin_kind: str) -> None:
         if attr_name == "*":
             return
@@ -376,7 +390,7 @@ def verify_python_code(
                 return
             parent_spec = _static_find_spec(parent_dotted, isolated_paths)
             if parent_spec and parent_spec.origin and parent_spec.origin.endswith((".py", ".pyi")):
-                exports = _static_exports_from_py_file(Path(parent_spec.origin))
+                exports = _exports(Path(parent_spec.origin))
                 if exports is not None and attr_name not in exports:
                     close = difflib.get_close_matches(attr_name, sorted(exports), n=6, cutoff=0.45)
                     issues.append(
@@ -404,8 +418,9 @@ def verify_python_code(
                 }
             )
 
+    nodes = list(ast.walk(tree))
     # Pass 1: Walk all Import and ImportFrom nodes anywhere in AST
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 state = _check_module_exists(alias.name, node.lineno)
@@ -432,7 +447,7 @@ def verify_python_code(
 
     # Pass 2: Check 1-hop attribute lookups on imported modules/classes (e.g., `json.dump_string`, `BaseModel.model_to_json`)
     seen_attr_checks: set[tuple[str, str, int]] = set()
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             base_alias = node.value.id
             if base_alias in alias_to_target and not node.attr.startswith("_"):
@@ -446,7 +461,7 @@ def verify_python_code(
     # Example: `class User(BaseModel): ...; u = User(id=1); u.model_dump_json(pretty=True)`
     # Example: `p = Path("a.txt"); p.write_text("hi", append=True)`
     local_subclass_map: dict[str, tuple[str, set[str]]] = {}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.ClassDef):
             defined_methods = {
                 item.name
@@ -484,7 +499,7 @@ def verify_python_code(
 
     assign_counts: dict[str, int] = {}
     candidate_instances: dict[str, tuple[str, set[str]]] = {}
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             var_name = node.targets[0].id
             assign_counts[var_name] = assign_counts.get(var_name, 0) + 1
@@ -509,168 +524,95 @@ def verify_python_code(
         for it in issues
     }
 
-    def _check_call_arguments_pure_static(
-        callable_dotted: str,
-        call_node: ast.Call,
-        *,
-        implicit_self: bool,
-    ) -> None:
-        explicit_kws = [kw.arg for kw in call_node.keywords if kw.arg is not None]
-        if not explicit_kws:
-            return
-        parts = callable_dotted.split(".")
-        spec_info: dict[str, Any] | None = None
-        for idx in range(len(parts) - 1, 0, -1):
-            mod_cand = ".".join(parts[:idx])
-            rem = parts[idx:]
-            if len(rem) not in (1, 2):
-                continue
-            mspec = _static_find_spec(mod_cand, isolated_paths)
-            if mspec and mspec.origin and mspec.origin.endswith((".py", ".pyi")):
-                spec_info = _static_callable_spec_from_py_file(
-                    Path(mspec.origin),
-                    rem[0],
-                    rem[1] if len(rem) == 2 else None,
-                )
-                if spec_info is not None:
-                    break
+    @cache
+    def _signature(target: str, implicit_self: bool = False) -> tuple[inspect.Signature, bool] | None:
+        if pure_static:
+            parts = target.split(".")
+            for idx in range(len(parts) - 1, max(0, len(parts) - 3), -1):
+                spec = _static_find_spec(".".join(parts[:idx]), isolated_paths)
+                if spec and spec.origin and spec.origin.endswith((".py", ".pyi")):
+                    info = _static_callable_spec_from_py_file(Path(spec.origin), *parts[idx:])
+                    if info:
+                        return info["signature"], implicit_self and info["is_unbound_instance_method"]
+            return None
 
-        if spec_info is None:
-            return
-
-        accepted_kws = set(spec_info["accepted_keywords"])
-        if implicit_self and spec_info.get("is_unbound_instance_method") and spec_info["all_positional_names"]:
-            accepted_kws.discard(spec_info["all_positional_names"][0])
-
-        has_varkw = bool(spec_info["has_var_keyword"])
-        if has_varkw and callable_dotted in FORWARDED_KWARGS_TARGETS:
-            delegate_dotted, bypass_kws = FORWARDED_KWARGS_TARGETS[callable_dotted]
-            if not (set(explicit_kws) & bypass_kws):
-                d_parts = delegate_dotted.split(".")
-                d_mspec = _static_find_spec(".".join(d_parts[:-1]), isolated_paths)
-                if d_mspec and d_mspec.origin and d_mspec.origin.endswith((".py", ".pyi")):
-                    d_spec = _static_callable_spec_from_py_file(Path(d_mspec.origin), d_parts[-1], None)
-                    if d_spec and not d_spec["has_var_keyword"]:
-                        accepted_kws |= set(d_spec["accepted_keywords"])
-                        has_varkw = False
-
-        if has_varkw:
-            return
-
-        for kw_name in explicit_kws:
-            if kw_name not in accepted_kws:
-                suggestions = difflib.get_close_matches(kw_name, sorted(accepted_kws), n=5, cutoff=0.4)
-                issues.append(
-                    {
-                        "kind": "invalid_call_keyword_argument",
-                        "line": call_node.lineno,
-                        "symbol": callable_dotted,
-                        "unexpected_keyword": kw_name,
-                        "signature": spec_info["signature"],
-                        "closest_valid_parameters": suggestions or sorted(accepted_kws)[:6],
-                    }
-                )
-
-    def _check_call_arguments_live(
-        callable_dotted: str,
-        call_node: ast.Call,
-        *,
-        implicit_self: bool,
-    ) -> None:
-        resolved = _resolve_live_object_isolated(callable_dotted, allow_cwd=allow_cwd, cwd=work_dir)
+        resolved = _resolve_live_object_isolated(target, allow_cwd=allow_cwd, cwd=work_dir)
         if resolved is None:
-            return
-        parent_obj, target_obj, last_attr = resolved
-        if not callable(target_obj):
-            return
-
-        effective_implicit_self = implicit_self
-        if implicit_self and isinstance(parent_obj, type):
-            raw_attr = inspect.getattr_static(parent_obj, last_attr, None)
-            if isinstance(raw_attr, (staticmethod, classmethod)):
-                effective_implicit_self = False
-        elif isinstance(target_obj, type):
-            effective_implicit_self = False
-
+            return None
+        parent, obj, attr = resolved
+        if implicit_self and isinstance(parent, type):
+            descriptor = inspect.getattr_static(parent, attr, None)
+            if isinstance(descriptor, (staticmethod, classmethod)):
+                implicit_self = False
         try:
-            sig = inspect.signature(target_obj)
+            return inspect.signature(obj), implicit_self and not isinstance(obj, type)
         except (ValueError, TypeError):
-            return
+            # CPython's math.log has no inspectable signature on some releases.
+            if target == "math.log" and inspect.isbuiltin(obj) and obj.__module__ == "math":
+                param = inspect.Parameter
+                return inspect.Signature([
+                    param("x", param.POSITIONAL_ONLY),
+                    param("base", param.POSITIONAL_ONLY, default=Ellipsis),
+                ]), False
+            return None
 
-        params = list(sig.parameters.values())
-        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params)
-        accepted_kws = {
-            p.name
-            for p in params
-            if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-        }
-        if effective_implicit_self and params and params[0].kind in (
-            inspect.Parameter.POSITIONAL_ONLY,
-            inspect.Parameter.POSITIONAL_OR_KEYWORD,
-        ):
-            accepted_kws.discard(params[0].name)
+    def _check_call(target: str, call: ast.Call, implicit_self: bool) -> str | None:
+        resolved = _signature(target, implicit_self)
+        if resolved is None:
+            return "signature_unavailable"
+        sig, bind_self = resolved
+        param = inspect.Parameter
+        accepted = {p.name for p in sig.parameters.values()
+                    if p.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY)}
+        if bind_self and sig.parameters:
+            accepted.discard(next(iter(sig.parameters)))
+        open_kwargs = any(p.kind == param.VAR_KEYWORD for p in sig.parameters.values())
+        explicit = [kw.arg for kw in call.keywords if kw.arg is not None]
+        reason = None
+        if open_kwargs and target in FORWARDED_KWARGS_TARGETS:
+            delegate, bypass = FORWARDED_KWARGS_TARGETS[target]
+            forwarded = None if bypass.intersection(explicit) else _signature(delegate)
+            if forwarded is not None:
+                params = forwarded[0].parameters.values()
+                accepted.update(p.name for p in params if p.kind in (param.POSITIONAL_OR_KEYWORD, param.KEYWORD_ONLY))
+                open_kwargs = any(p.kind == param.VAR_KEYWORD for p in params)
+        if open_kwargs and set(explicit) - accepted:
+            reason = "forwarded_keywords_unresolved"
 
-        explicit_kws = [kw.arg for kw in call_node.keywords if kw.arg is not None]
-
-        # Handle stdlib wrappers (`json.dumps`, `subprocess.run`) that forward `**kwargs` to a closed target
-        enforced_closed_kwargs = not has_var_kw
-        if has_var_kw and callable_dotted in FORWARDED_KWARGS_TARGETS:
-            delegate_dotted, bypass_kws = FORWARDED_KWARGS_TARGETS[callable_dotted]
-            if not (set(explicit_kws) & bypass_kws):
-                del_res = _resolve_live_object_isolated(delegate_dotted, allow_cwd=allow_cwd, cwd=work_dir)
-                if del_res is not None:
-                    try:
-                        del_sig = inspect.signature(del_res[1])
-                        del_params = list(del_sig.parameters.values())
-                        if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in del_params):
-                            accepted_kws |= {
-                                p.name
-                                for p in del_params
-                                if p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
-                            }
-                            enforced_closed_kwargs = True
-                    except (ValueError, TypeError):
-                        pass
-
-        bad_kw_found = False
-        if enforced_closed_kwargs:
-            for kw_name in explicit_kws:
-                if kw_name not in accepted_kws:
-                    bad_kw_found = True
-                    suggestions = difflib.get_close_matches(kw_name, sorted(accepted_kws), n=5, cutoff=0.4)
-                    issues.append(
-                        {
-                            "kind": "invalid_call_keyword_argument",
-                            "line": call_node.lineno,
-                            "symbol": callable_dotted,
-                            "unexpected_keyword": kw_name,
-                            "signature": str(sig),
-                            "closest_valid_parameters": suggestions or sorted(accepted_kws)[:6],
-                        }
-                    )
-
-        # Positional / required-argument arity check when no `*args` / `**kwargs` unpacking is used at call site
-        has_starred_pos = any(isinstance(a, ast.Starred) for a in call_node.args)
-        has_unpacked_kw = any(kw.arg is None for kw in call_node.keywords)
-        if not bad_kw_found and not has_starred_pos and not has_unpacked_kw and not has_var_kw:
-            dummy_pos = ([object()] if effective_implicit_self else []) + [object() for _ in call_node.args]
-            dummy_kws = {kw.arg: object() for kw in call_node.keywords if kw.arg is not None}
+        before = len(issues)
+        if not open_kwargs:
+            for name in explicit:
+                if name not in accepted:
+                    suggestions = difflib.get_close_matches(name, sorted(accepted), n=5, cutoff=0.4)
+                    issues.append({
+                        "kind": "invalid_call_keyword_argument", "line": call.lineno, "symbol": target,
+                        "unexpected_keyword": name, "signature": str(sig),
+                        "closest_valid_parameters": suggestions or sorted(accepted)[:6],
+                    })
+        if len(issues) != before:
+            return None
+        unpacked = any(isinstance(arg, ast.Starred) for arg in call.args) or len(explicit) != len(call.keywords)
+        if len(set(explicit)) != len(explicit):
+            error = "repeated keyword argument"
+        elif unpacked:
+            return "dynamic_argument_unpacking"
+        else:
+            # **kwargs does not waive required arguments or positional limits.
             try:
-                sig.bind(*dummy_pos, **dummy_kws)
+                sig.bind(*([None] * (len(call.args) + int(bind_self))), **dict.fromkeys(explicit))
+                return reason
             except TypeError as exc:
-                issues.append(
-                    {
-                        "kind": "invalid_call_signature",
-                        "line": call_node.lineno,
-                        "symbol": callable_dotted,
-                        "signature": str(sig),
-                        "detail": f"TypeError: {exc}",
-                    }
-                )
+                error = str(exc)
+        issues.append({
+            "kind": "invalid_call_signature", "line": call.lineno, "symbol": target,
+            "signature": str(sig), "detail": f"TypeError: {error}",
+        })
+        return None
 
     # Pass 3: Validate `ast.Call` keyword arguments & arity on imported functions, classes, and instances
     checked_calls_count = 0
-    for node in ast.walk(tree):
+    unresolved: list[dict[str, Any]] = []
+    for node in nodes:
         if not isinstance(node, ast.Call):
             continue
         call_target: str | None = None
@@ -689,6 +631,15 @@ def verify_python_code(
                         _check_symbol_on_target(cls_dotted, node.func.attr, node.lineno, "attribute_not_found_on_imported_symbol")
                         call_target = f"{cls_dotted}.{node.func.attr}"
                         implicit_self = True
+            elif isinstance(node.func.value, ast.Attribute):
+                # Resolve module chains such as os.path.join or np.linalg.norm.
+                chain = []
+                base = node.func
+                while isinstance(base, ast.Attribute):
+                    chain.append(base.attr)
+                    base = base.value
+                if isinstance(base, ast.Name) and base.id in alias_to_target:
+                    call_target = ".".join([alias_to_target[base.id], *reversed(chain)])
             elif isinstance(node.func.value, ast.Call):
                 cls_info = _resolve_constructor_class(node.func.value.func)
                 if cls_info is not None and node.func.attr not in cls_info[1]:
@@ -696,20 +647,36 @@ def verify_python_code(
                     call_target = f"{cls_info[0]}.{node.func.attr}"
                     implicit_self = True
 
-        if not call_target or call_target in already_missing_symbols:
+        if not call_target:
             continue
-        if any(it.get("symbol") == call_target and it.get("line") == node.lineno for it in issues):
+        if call_target in already_missing_symbols or any(
+            it.get("symbol") == call_target and it.get("kind") == "attribute_not_found_on_imported_symbol"
+            for it in issues
+        ):
+            # A known missing symbol already has a definitive diagnostic.
+            checked_calls_count += 1
             continue
-
-        checked_calls_count += 1
-        if pure_static:
-            _check_call_arguments_pure_static(call_target, node, implicit_self=implicit_self)
+        reason = _check_call(call_target, node, implicit_self)
+        if reason:
+            unresolved.append({"symbol": call_target, "line": node.lineno, "reason": reason})
         else:
-            _check_call_arguments_live(call_target, node, implicit_self=implicit_self)
+            checked_calls_count += 1
 
+    if issues:
+        status, valid = "issues_found", False
+    elif unresolved or warnings:
+        status, valid = ("partially_verified" if checked_calls_count else "unknown"), None
+    else:
+        status, valid = "ok", True
     return {
-        "status": "ok" if not issues else "issues_found",
-        "valid": len(issues) == 0,
+        "status": status,
+        "valid": valid,
+        "coverage": {
+            "calls_detected": checked_calls_count + len(unresolved),
+            "calls_checked": checked_calls_count,
+            "calls_unresolved": len(unresolved),
+        },
+        "unresolved": unresolved,
         "execution": "none (snippet never executed)",
         "pure_static": pure_static,
         "cwd_isolated": not allow_cwd,
@@ -725,7 +692,8 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
 
     parser = argparse.ArgumentParser(
-        description="Verify Python snippet syntax, imports, and 1-hop API attributes without executing the snippet."
+        description="Verify Python syntax, imports and API calls without executing the snippet.",
+        epilog="Exit 0: checks passed. Exit 1: issues or input error. Exit 2: incomplete verification or CLI usage error."
     )
     parser.add_argument("file", nargs="?", default="", help="Optional path to a Python .py file to verify.")
     parser.add_argument("--code", default="", help="Inline Python snippet string to verify.")
@@ -744,9 +712,10 @@ def main(argv: list[str] | None = None) -> int:
             {"block_index": idx, **verify_python_code(blk, allow_cwd=args.allow_cwd, pure_static=args.pure_static)}
             for idx, blk in enumerate(blocks)
         ]
-        all_valid = all(r["valid"] for r in results)
+        verdicts = [r["valid"] for r in results]
+        all_valid = False if False in verdicts else (True if verdicts and all(verdicts) else None)
         print(json.dumps({"markdown_file": str(md_path), "blocks_checked": len(blocks), "all_valid": all_valid, "results": results}, ensure_ascii=False, indent=2))
-        return 0 if all_valid else 1
+        return 2 if all_valid is None else int(not all_valid)
 
     if args.code:
         source_code = args.code
@@ -761,7 +730,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = verify_python_code(source_code, allow_cwd=args.allow_cwd, pure_static=args.pure_static)
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report["valid"] else 1
+    return 2 if report["valid"] is None else int(not report["valid"])
 
 
 if __name__ == "__main__":

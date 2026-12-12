@@ -282,7 +282,7 @@ export function defineTruthGuardTools(cfg, ctx) {
     {
       name: 'truth_verify_project',
       description:
-        'Inspect workspace manifests (`package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`, `Makefile`), generate a fast (<0.1s) panoramic `repo_map` of files & symbols, batch-read up to 15 complete workspace files in ONE <0.05s call (`read_files`), or verify whether repo file paths, `npm/pnpm` scripts, and dependencies exist.',
+        'Inspect workspace manifests (`package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml`, `Makefile`), generate a ranked `repo_map` of files & symbols, batch-read up to 8 workspace files per call (`read_files`), or verify whether repo file paths, `npm/pnpm` scripts, and dependencies exist.',
       parameters: {
         type: 'object',
         properties: {
@@ -292,13 +292,13 @@ export function defineTruthGuardTools(cfg, ctx) {
           },
           repo_map: {
             type: 'boolean',
-            description: 'Set true to include a fast (<0.1s) panoramic map of repository files, line counts, and top-level classes/functions.',
+            description: 'Set true to include a ranked map of repository files, line counts, and top-level classes/functions.',
           },
           read_files: {
             type: 'array',
             maxItems: 8,
             items: { type: 'string' },
-            description: 'Batch-read 4-8 repo-relative text files (with line numbers, auto-capped at 40KB/batch so output is never truncated; excess paths return in `deferred_next_batch`) in ONE <0.05s call.',
+            description: 'Read up to 8 text files with line numbers, up to 24,000 characters each and 40,000 total. Check `truncated` and `deferred_next_batch`.',
           },
           summary_only: {
             type: 'boolean',
@@ -432,7 +432,7 @@ export function defineTruthGuardTools(cfg, ctx) {
     {
       name: 'truth_verify_snippet',
       description:
-        'Verify Python code snippet syntax, imports, 1-hop imported symbol attributes, AND function/method call keyword arguments (`kwargs` & arity) BEFORE presenting code, without executing a single line of the candidate snippet. Pass `pure_static: true` for strict zero-module-import AST checking.',
+        'Verify Python code snippet syntax, imports, 1-hop imported symbol attributes, AND function/method call keyword arguments (`kwargs` & arity) BEFORE presenting code, without executing a single line of the candidate snippet. Use `pure_static: true` to avoid importing target modules. A null `valid` means incomplete verification. Check `coverage` and `unresolved`.',
       parameters: {
         type: 'object',
         properties: {
@@ -571,7 +571,7 @@ export function apply(ctx, config = {}) {
   const fibers = [];
   const agentPromptDisposers = new Map();
 
-  // 1. Register all 5 deterministic verification tools
+  // 1. Register all 6 deterministic verification tools
   ctx.effect(() => {
     const registered = [];
     try {
@@ -608,7 +608,7 @@ export function apply(ctx, config = {}) {
       if (typeof commandsService?.register !== 'function') return undefined;
       const command = {
         name: 'truth',
-        description: 'CS & Engineering Truth Guard: 查看插件状态、当前工程技术栈清单、毫秒级项目文件/符号骨架图、本机 Python 快照，或快速核验 CLI 参数 / GitHub / PyPI。',
+        description: 'CS & Engineering Truth Guard: 查看插件状态、当前工程技术栈清单、项目文件/符号骨架图、本机 Python 快照，或快速核验 CLI 参数 / GitHub / PyPI。',
         input: { hint: 'status | project [dir] | map [dir] | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>' },
         async handler(invocation) {
           try {

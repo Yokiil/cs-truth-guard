@@ -11,19 +11,21 @@
 3. **编造 CLI / PowerShell 参数**：跨版本记忆串台，给出本地根本跑不通的 `git` / `docker` / PowerShell `--flag`；
 4. **推荐已归档停更（Archived）开源库、幽灵包（Slopsquatting）或 404 死链文档**。
 
-`cs-truth-guard` 将**项目仓库清单感知**、**零执行代码与函数参数签名预检**、**CLI 参数实测**、**开源库维护状态/供应链核验**与**交付前 `Stop` 代码门禁**封装为一套毫秒级确定性工具链。
+`cs-truth-guard` 将**项目仓库清单感知**、**零执行代码与函数参数签名预检**、**CLI 参数实测**、**开源库维护状态/供应链核验**与**交付前 `Stop` 代码门禁**整合到一套工程核验工具中。
 
 ---
 
 ## Core Engineering Capabilities & Security Boundaries (核心能力与安全边界)
 
-1. **工程上下文对齐与毫秒级全景骨架图（`verify_project.py` / `truth_verify_project`）**：
+1. **工程上下文对齐与仓库地图（`verify_project.py` / `truth_verify_project`）**：
    - 自动识别当前工作区的 `package.json`（含根据锁文件识别 `pnpm`/`yarn`/`bun`/`npm` 及可用 `scripts`）、`pyproject.toml` / `requirements*.txt`、`go.mod`、`Cargo.toml`、`Makefile` 与 `.env.example` 键名（绝不读取真实 `.env` 或 `.local.json` 密钥），校验文件路径、脚本命令与依赖包是否真实存在于当前项目，缺失时自动给出最接近候选。
-   - **全景文件与符号骨架图 + 单次多文件批量直读（`--repo-map` + `--read-files` / `read_files`）**：基于 `git ls-files` 快速索引与静态 AST/符号提取，在 `<0.1s` 内单次输出项目文件列表、行数、模块摘要与顶层类/函数清单，并支持单次调用安全批量直读最多 15 个工作区源码文件（严格拦截 `../` 越界及 `.env`/`.local.json`），彻底消除 20+ 轮逐文件串行探索与分段翻页延迟。
-   - **只读快车道与子代理去膨胀**：常驻规则压至 `<800B`，仅在根会话（Root Agent）注入，绝不污染委派子智能体（Subagents），且在纯代码阅读/走查任务中严禁触发环境探测或外部注册表仪式。
+   - **仓库地图与批量读取**。`--repo-map` 与工程清单共用一次文件扫描，最多索引 4,000 个文件，默认展示 80 个文件的行数、摘要和符号。`--read-files` / `read_files` 每批最多 8 个文件，默认每个文件最多 24,000 字符，每批最多 40,000 字符（含行号，不含 JSON 包装）。检查 `truncated` 和 `deferred_next_batch` 确认内容是否完整。耗时取决于机器、解释器启动和仓库规模。
+   - **DSH 常驻规则**。DSH 只向根会话注入小于 800 字节的精简规则。其他宿主可使用独立的 `rules/AGENTS.md`，两者内容和长度不同。
 2. **代码语法、导入、属性与函数调用参数预检（`verify_snippet.py` / `py_inspect.py`）**：
    - **候选代码绝不执行，且默认隔离 CWD**：对候选脚本或 Markdown 代码块仅做 `ast.parse` 语法树与调用点分析，**绝不执行候选代码中的任何语句**；默认将当前工作目录（CWD）移出 `sys.path` 防止同名恶意模块被意外导入。
    - **支持 `ast.Call` 关键字参数（`kwargs`）与参数个数核验**：基于 `inspect.signature`（含标准库转发包装器与子类实例追踪）在贴出代码前直接拦截假参数名并返回 `closest_valid_parameters`（例如 `capture=True` → 提示 `capture_output`）。
+   - **如何解读结果**。`valid: true`（退出码 `0`）表示已覆盖的检查没有发现问题。`valid: false`（`1`）表示存在明确错误。`valid: null`（`2`）表示 `partially_verified` 或 `unknown`，例如缺少可用签名、动态参数展开或仅在其他环境发现依赖。Markdown 的 `all_valid` 使用同一规则，明确错误优先，无 Python 代码块返回 `null`。调用方需区分 `false` 与 `null`。
+   - `coverage` 仅统计能关联到导入符号或已追踪实例的调用。`calls_checked` 包括确认出错的调用。`unresolved` 列出未能判定的调用和原因。本地函数、动态生成的调用和运行时行为不在保证范围内。
    - **默认反射模式与 `--pure-static` 纯静态边界**：默认模式下对 `site-packages` 中已安装第三方库做签名反射时，**目标库的顶层初始化代码（`__init__.py`）仍可能执行**（若显式加 `--allow-cwd` 则也可能导入工作目录模块）。在严格安全审计场景下需要完全禁止任何模块导入副作用时，请显式传入 **`verify_snippet.py --pure-static`** 或 **`py_inspect.py --ast <file.py>`**。
 3. **开源选型、依赖供应链与外链存活核验（`verify_registry.py`）**：
    - **GitHub 仓库状态**：检测仓库是否 `404`、是否已被标记为 **`archived: true`（归档停更）** 或超过 2 年无提交（`STALE`），防止项目选型踩坑；
@@ -44,8 +46,8 @@
 
 ```mermaid
 flowchart TD
-    Q["日常软件工程 / CS / AI 开发任务"] --> L1["Layer 1: <800B 根会话轻量哨兵 (rules/AGENTS.md / DSH Root Only)"]
-    L1 -->|"阅读 / 总结 / 走查本地代码库"| ReadFast["只读快车道: 可选单次 --repo-map (<0.1s) + 单轮并行批量读取 4-8 个文件"]
+    Q["日常软件工程 / CS / AI 开发任务"] --> L1["Layer 1: rules/AGENTS.md 或 DSH 根会话精简规则"]
+    L1 -->|"阅读 / 总结 / 走查本地代码库"| ReadFast["只读快车道: 可选单次 --repo-map + 单轮并行批量读取 4-8 个文件"]
     L1 -->|"算法 / OS / 协议等稳定计算机基础"| Fast["直接作答 (零额外工具开销)"]
     L1 -->|"提问隐含错误 API / 错误技术前提"| Refute["反迎合纠偏: 先用实测证据驳斥错误前提再给方案"]
     L1 -->|"输出代码 / 项目命令 / CLI 参数 / 外部依赖选型"| L2["Layer 2: 单跳按症状精准核验 (cs-deep-verify)"]
@@ -141,7 +143,7 @@ git clone --branch v0.7.0 --depth 1 https://github.com/Yokiil/cs-truth-guard.git
 ## Practical CLI Usage
 
 ```bash
-# 1. 盘点当前工程项目的技术栈清单、生成 <0.1s 全景文件/符号骨架图 (--repo-map)，或校验脚本命令与路径
+# 1. 盘点当前工程项目的技术栈清单、生成全景文件/符号骨架图 (--repo-map)，或校验脚本命令与路径
 python skills/cs-deep-verify/scripts/verify_project.py --root . --repo-map
 python skills/cs-deep-verify/scripts/verify_project.py --root . --check-scripts test:dsh build:prod --check-paths dsh/index.js
 
@@ -165,11 +167,13 @@ node --test tests/test_dsh_plugin.mjs
 
 ---
 
-## Empirical Ablation Summary
+## 历史消融实验（v0.5.0 配置）
 
-在 25 道开发者对抗陷阱与计算机基础良性对照题（4 组消融 × 双模型共 200 次调用）中，相比无工具基线（`G0`，解决率 `65.0%`）与纯提示词（`G1`，解决率 `65.0%–85.0%`），接入常驻分级哨兵与本地确定性核验工具链（`G3`）在该测试集上将两款模型解决率提升至 `20/20`，同时使 `gpt-6.1-sol` 平均响应耗时较无哨兵懒加载组（`G2`）缩短 **47%**（`39.9s → 21.1s`），并在良性基础题上保持 `0%` 冗余工具调用。
+[原始记录](./evals/results/raw/ablation_runs.jsonl) 包含 25 道题、4 组配置和 2 款模型，共 200 条记录。两款模型在 20 道对抗题上从 G0 的 13/20 提升到 G2 和 G3 的 20/20。5 道基础题中，G3 的确定性工具调用率分别为 DeepSeek 20%（1/5）和 GPT 0%（0/5）。
 
-> **注**：实验数据对应当前测试集（[ablation_suite.json](./evals/ablation_suite.json)）、评测模型、正则评分契约与运行环境快照（`Layer 1+2+4`，未调用依赖宿主子会话的 `truth-auditor`），用于衡量组件相对消融收益而非通用开放域绝对准确率。完整逐题工具轨迹与离线无密钥复核方法（`python evals/run_ablation_experiment.py --regrade-only`）见 [ABLATION_REPORT.md](./evals/results/ABLATION_REPORT.md) 与 [ablation_runs.jsonl](./evals/results/raw/ablation_runs.jsonl)。
+`gpt-6.1-sol` 的对抗题平均耗时从 G2 的 39.94 秒降至 G3 的 21.05 秒，但中位数从 14.22 秒升至 17.85 秒。G2 最慢的一题耗时 448.05 秒。逐题比较，G3 在 5/20 题中更快。这个样本不足以推断普遍加速。
+
+`python evals/run_ablation_experiment.py --regrade-only` 仅用现有回答离线判分。[报告](./evals/results/ABLATION_REPORT.md) 标明配置差异、P50、P95 与配对结果。历史实验未评估当前工程清单、代码预检、仓库地图、批量读取或宿主审计子代理的增量收益。
 
 ---
 
