@@ -42,6 +42,9 @@ jobs:
       - name: Run DeepSeek Harness (DSH) Cordis plugin test suite
         run: node --test tests/test_dsh_plugin.mjs
 
+      - name: Check offline engineering verdicts and benign false positives
+        run: python evals/run_engineering_eval.py
+
       - name: Run offline evaluation rubric calibration self-test
         run: python evals/run_eval.py --self-test
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic Python & AI library introspection utility for cs-deep-verify (v0.7.0).
+"""Deterministic Python & AI library introspection utility for cs-deep-verify (v0.8.0).
 
 Capabilities & Security Boundaries:
 - By default, isolates `sys.path` by removing the current working directory (CWD)
@@ -26,11 +26,19 @@ import difflib
 import importlib
 import importlib.metadata as metadata
 import inspect
+import importlib.util
 import json
 import os
 from pathlib import Path
 import sys
 from typing import Any
+
+
+# Standalone CLI and file-based host loaders need the same bundled contract.
+_contract_spec = importlib.util.spec_from_file_location("truth_contract", Path(__file__).with_name("truth_contract.py"))
+assert _contract_spec is not None and _contract_spec.loader is not None
+contract = importlib.util.module_from_spec(_contract_spec)
+_contract_spec.loader.exec_module(contract)
 
 COMMON_CS_AI_PACKAGES = [
     "torch",
@@ -93,6 +101,7 @@ def isolate_sys_path(allow_cwd: bool = False, cwd: Path | None = None) -> list[s
     return cleaned
 
 
+@contract.by_status(passed={"parsed_statically"}, failed={"file_not_found", "parse_error"})
 def inspect_file_ast(file_path: str | Path) -> dict[str, Any]:
     """Zero-execution static AST signature extractor for untrusted local .py files."""
     p = Path(file_path)
@@ -369,6 +378,7 @@ def dump_env(cwd: Path | None = None) -> dict[str, Any]:
     }
 
 
+@contract.by_status(passed={"found"}, failed={"attribute_not_found", "error"})
 def resolve_dotted(
     target: str,
     sibling_envs: list[dict[str, str]] | None = None,
@@ -540,8 +550,11 @@ def main(argv: list[str] | None = None) -> int:
             inspections.append(res)
         output["inspections"] = inspections
 
+    checks = output.get("ast_inspections", []) + output.get("inspections", [])
+    if checks:
+        output.update(contract.aggregate(r["verdict"] for r in checks))
     print(json.dumps(output, ensure_ascii=False, indent=2))
-    return 0
+    return contract.exit_code(output) if checks else 0
 
 
 if __name__ == "__main__":

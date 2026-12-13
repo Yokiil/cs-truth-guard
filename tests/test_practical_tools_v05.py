@@ -1,4 +1,4 @@
-"""Cross-platform unit tests for cs-truth-guard (v0.7.0) practical engineering tools:
+"""Cross-platform unit tests for cs-truth-guard (v0.8.0) practical engineering tools:
 - verify_snippet.py (syntax, imports, 1-hop attributes, zero execution, markdown blocks)
 - verify_registry.py (github archived/stale/404, openalex, url SSRF blocks)
 - env_snapshot.py (compact snapshot collection & markdown rendering)

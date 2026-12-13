@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic registry, repository, link & academic verifier for cs-truth-guard (v0.7.0).
+"""Deterministic registry, repository, link & academic verifier for cs-truth-guard (v0.8.0).
 
 Supported registries (all zero-dependency, no API key required):
 - `arxiv`: Verify arXiv IDs (modern & legacy `cs/...`) or search exact paper titles.
@@ -25,8 +25,10 @@ import argparse
 from datetime import datetime, timezone
 import email.message
 import ipaddress
+import importlib.util
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import socket
@@ -44,7 +46,16 @@ try:
 except ImportError:  # pragma: no cover
     certifi = None  # type: ignore[assignment]
 
-USER_AGENT = "cs-truth-guard/0.7.0 (https://github.com/Yokiil/cs-truth-guard)"
+
+# Standalone CLI and file-based host loaders need the same bundled contract.
+_contract_spec = importlib.util.spec_from_file_location("truth_contract", Path(__file__).with_name("truth_contract.py"))
+assert _contract_spec is not None and _contract_spec.loader is not None
+contract = importlib.util.module_from_spec(_contract_spec)
+_contract_spec.loader.exec_module(contract)
+
+registry_result = contract.by_status(passed={"found", "alive"}, failed={"not_found", "dead_link", "invalid_format"})
+
+USER_AGENT = "cs-truth-guard/0.8.0 (https://github.com/Yokiil/cs-truth-guard)"
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
 ARXIV_ID_RE = re.compile(
     r"^(?:arxiv:)?(?P<id>\d{4}\.\d{4,5}|[a-z\-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?$",
@@ -202,6 +213,7 @@ def _parse_arxiv_entries(xml_bytes: bytes) -> list[dict[str, Any]]:
     return entries
 
 
+@registry_result
 def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
     raw = query.strip()
     if raw.startswith("http://") or raw.startswith("https://"):
@@ -267,6 +279,7 @@ def verify_arxiv(query: str, max_results: int = 3) -> dict[str, Any]:
         return {"tool": "verify_registry", "registry": "arxiv", "query": query, "status": "network_error", "error": str(exc)}
 
 
+@registry_result
 def verify_openalex(query: str, max_results: int = 3) -> dict[str, Any]:
     """Search OpenAlex across 250M+ CS conference & journal papers (covers non-arXiv venues)."""
     clean = query.strip()
@@ -315,6 +328,7 @@ def verify_openalex(query: str, max_results: int = 3) -> dict[str, Any]:
         return {"tool": "verify_registry", "registry": "openalex", "query": query, "status": "network_error", "error": str(exc)}
 
 
+@registry_result
 def verify_doi(doi_input: str) -> dict[str, Any]:
     clean = doi_input.strip()
     for prefix in ("https://doi.org/", "http://doi.org/", "doi:", "DOI:"):
@@ -395,6 +409,7 @@ def _extract_pypi_trust_signals(info: dict[str, Any], releases_map: dict[str, An
     return signals
 
 
+@registry_result
 def verify_pypi(package_name: str) -> dict[str, Any]:
     clean = package_name.strip()
     url = f"https://pypi.org/pypi/{urllib.parse.quote(clean)}/json"
@@ -432,6 +447,7 @@ def verify_pypi(package_name: str) -> dict[str, Any]:
         return {"tool": "verify_registry", "registry": "pypi", "query": package_name, "status": "network_error", "error": str(exc)}
 
 
+@registry_result
 def verify_npm(package_name: str) -> dict[str, Any]:
     clean = package_name.strip()
     encoded = urllib.parse.quote(clean, safe="@/")
@@ -550,6 +566,7 @@ def _format_github_repo_payload(repo_input: str, owner: str, repo: str, data: di
     }
 
 
+@registry_result
 def verify_github(repo_input: str) -> dict[str, Any]:
     """Verify GitHub repository existence, archived/disabled status, and maintenance freshness."""
     m = GITHUB_REPO_RE.match(repo_input.strip())
@@ -661,6 +678,7 @@ class _SafePublicRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+@registry_result
 def verify_url(url_input: str, timeout: float = 10.0) -> dict[str, Any]:
     """Check whether a public documentation/reference URL is alive or a 404 dead link."""
     clean = url_input.strip()
@@ -810,8 +828,9 @@ def main(argv: list[str] | None = None) -> int:
     }[args.registry]
 
     results = [{"tool": "verify_registry", **dispatch(q)} for q in args.queries]
-    print(json.dumps({"tool": "verify_registry", "results": results}, ensure_ascii=False, indent=2))
-    return 0
+    report = {"tool": "verify_registry", "results": results, **contract.aggregate(r["verdict"] for r in results)}
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    return contract.exit_code(report)
 
 
 if __name__ == "__main__":

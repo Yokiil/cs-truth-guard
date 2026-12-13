@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Workspace & project manifest, panoramic repo-map, script, dependency & path verifier (v0.7.0).
+"""Workspace & project manifest, panoramic repo-map, script, dependency & path verifier (v0.8.0).
 
 Grounds coding agents in the ACTUAL current repository so generated commands, imports,
 and file references match the project's declared tech stack rather than generic defaults:
@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import ast
 import difflib
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -33,6 +34,13 @@ import shutil
 import subprocess
 import sys
 from typing import Any
+
+
+# Standalone CLI and file-based host loaders need the same bundled contract.
+_contract_spec = importlib.util.spec_from_file_location("truth_contract", Path(__file__).with_name("truth_contract.py"))
+assert _contract_spec is not None and _contract_spec.loader is not None
+contract = importlib.util.module_from_spec(_contract_spec)
+_contract_spec.loader.exec_module(contract)
 
 try:
     import tomllib  # Python 3.11+
@@ -83,13 +91,39 @@ EXTENSIONLESS_PROJECT_FILES = frozenset(
     {"Makefile", "Dockerfile", "Containerfile", "Procfile", "Justfile", "Vagrantfile", "LICENSE"}
 )
 NEW_FILE_CONTEXT_RE = re.compile(
-    r"(?:新建|新增|创建|添加|生成|写入|create|add|new\s+file|write)\s*[^\n`]{0,24}$",
-    re.IGNORECASE,
+    r"(?:新建|新增|创建|添加|生成|\bcreate|\badd|\bnew\s+(?:file|script))[^\n`。；，,;]{0,26}$", re.I,
 )
 NEGATION_CONTEXT_RE = re.compile(
-    r"(?:不存在|没有|无效|不是|不要|切勿|does\s+not\s+exist|no\s+such|invalid|missing)\s*[^\n`]{0,20}$",
-    re.IGNORECASE,
+    r"(?:不存在|没有|无效|不是|不要|别运行|切勿|禁止|编造|错误(?:示例|用法|命令|写法)|反例|"
+    r"\b(?:do\s+not|don['’]t|never|avoid|no\s+such|invalid|missing|fake|incorrect|wrong|bad example|counterexample)\b)"
+    r"[^\n`。；，,;]{0,28}$", re.I,
 )
+TRAILING_NEGATION_RE = re.compile(
+    r"^[ \t]*并?(?:不存在|无效|已移除|是(?:错误|反例|虚构)|不可用|"
+    r"(?:does\s+not|doesn['’]t)\s+exist\b|(?:is|was)\s+(?:not\s+(?:found|available|valid)|invalid|missing|wrong)\b)", re.I,
+)
+PATH_ACTION_RE = re.compile(r"(?:编辑|修改|查看|打开|读取|更新|\b(?:edit|modify|open|read|update)\b)[^\n`。；，,;]{0,20}$", re.I)
+FENCE_RE = re.compile(r"```(?P<lang>[^\r\n`]*)\r?\n(?P<body>.*?)```", re.S)
+
+
+def draft_prose(text: str) -> str:
+    """Keep shell recommendations, not strings embedded in other source blocks."""
+    def replace(match: re.Match[str]) -> str:
+        lang = match.group("lang").strip().lower()
+        prefix = text[max(0, match.start() - 70):match.start()].rstrip()
+        if lang not in {"sh", "bash", "zsh", "shell", "console", "powershell", "pwsh", "cmd", ""} or NEGATION_CONTEXT_RE.search(prefix):
+            return "\n"
+        lines = (line.strip().removeprefix("$ ") for line in match.group("body").splitlines())
+        return "\n" + "\n".join(f"`{line}`" for line in lines if line and not line.startswith("#")) + "\n"
+    return FENCE_RE.sub(replace, text)
+
+
+def is_recommendation(text: str, match: re.Match[str]) -> bool:
+    # Match the clause adjacent to THIS claim. A negated example cannot excuse the next command.
+    prefix = text[max(0, match.start() - 72):match.start()].rstrip("` *\t")
+    suffix = text[match.end():match.end() + 60].lstrip("` *\t")
+    return not (NEGATION_CONTEXT_RE.search(prefix) or NEW_FILE_CONTEXT_RE.search(prefix)
+                or TRAILING_NEGATION_RE.search(suffix))
 
 
 def _norm_py_pkg(name: str) -> str:
@@ -782,16 +816,20 @@ def verify_project_claims(
         s = script_name.strip()
         if s in node_scripts:
             return {"script": s, "exists": True, "runner": f"{node_pm} run {s}"}
-        if s in make_targets:
+        if source != "draft_text" and s in make_targets:
             return {"script": s, "exists": True, "runner": f"make {s}"}
-        close = difflib.get_close_matches(s, all_known_scripts, n=5, cutoff=0.35) or all_known_scripts[:8]
+        if not manifest.get("node") and (source == "draft_text" or not make_targets):
+            warnings.append({"kind": "script_manifest_unavailable", "script": s})
+            return {"script": s, "exists": None}
+        choices = sorted(node_scripts) if source == "draft_text" else all_known_scripts
+        close = difflib.get_close_matches(s, choices, n=5, cutoff=0.35) or choices[:8]
         issues.append(
             {
                 "kind": "project_script_not_found",
                 "source": source,
                 "script": s,
                 "package_manager": node_pm if manifest.get("node") else None,
-                "available_scripts": all_known_scripts,
+                "available_scripts": choices,
                 "closest_valid_scripts": close,
             }
         )
@@ -835,9 +873,10 @@ def verify_project_claims(
                 {"dependency": raw_dep, "declared": True, "source": hit[0], "version_spec": hit[1]}
             )
         else:
-            entry = {"dependency": raw_dep, "declared": False}
-            checked_deps.append(entry)
-            if has_any_dep_manifest:
+            checked_deps.append({"dependency": raw_dep, "declared": False if has_any_dep_manifest else None})
+            if not has_any_dep_manifest:
+                warnings.append({"kind": "dependency_manifest_unavailable", "dependency": raw_dep})
+            else:
                 warnings.append(
                     {
                         "kind": "undeclared_project_dependency",
@@ -850,50 +889,52 @@ def verify_project_claims(
                     }
                 )
 
-    # 4. Automatic Markdown / response draft scan for hallucinated `npm/pnpm/yarn run` scripts & repo paths
+    # 4. Include confirmed draft claims in coverage, not just their errors.
+    skipped = 0
     if draft_text:
-        if manifest.get("node"):
-            seen_draft_scripts: set[str] = set()
-            for m in PKG_RUN_SCRIPT_RE.finditer(draft_text):
-                sc = m.group("script")
-                prefix = draft_text[max(0, m.start() - 28) : m.start()]
-                if NEGATION_CONTEXT_RE.search(prefix):
-                    continue
-                if sc not in seen_draft_scripts:
-                    seen_draft_scripts.add(sc)
-                    _verify_one_script(sc, "draft_text")
+        text = draft_prose(draft_text)
+        seen_scripts = set()
+        for m in PKG_RUN_SCRIPT_RE.finditer(text):
+            name = m.group("script")
+            if not is_recommendation(text, m):
+                skipped += 1
+            elif name not in seen_scripts:
+                seen_scripts.add(name)
+                checked_scripts.append(_verify_one_script(name, "draft_text"))
 
-        existing_top_dirs = {
-            e.rstrip("/")
-            for e in manifest["top_level_entries"]
-            if e.endswith("/")
-        }
-        seen_draft_paths: set[str] = set()
-        for m in BACKTICK_REL_PATH_RE.finditer(draft_text):
-            rel_p = m.group("path")
-            first_seg = rel_p.split("/", 1)[0]
-            if first_seg not in existing_top_dirs:
+        existing_dirs = {e.rstrip("/") for e in manifest["top_level_entries"] if e.endswith("/")}
+        seen_paths = set()
+        for m in BACKTICK_REL_PATH_RE.finditer(text):
+            path = m.group("path").removeprefix("./")
+            last = path.rstrip("/").rsplit("/", 1)[-1]
+            if not (path.endswith("/") or last in EXTENSIONLESS_PROJECT_FILES or FILE_EXTENSION_RE.search(last)):
+                continue  # Extensionless API routes are not filesystem claims.
+            if not is_recommendation(text, m):
+                skipped += 1
                 continue
-            last_seg = rel_p.rstrip("/").rsplit("/", 1)[-1]
-            is_file_or_explicit_dir = (
-                rel_p.endswith("/")
-                or last_seg in EXTENSIONLESS_PROJECT_FILES
-                or bool(FILE_EXTENSION_RE.search(last_seg))
-            )
-            if not is_file_or_explicit_dir:
-                # Ignore extensionless URI/API routes such as `api/v1/users` or `api/v2.0`
+            if path in seen_paths:
                 continue
-            prefix = draft_text[max(0, m.start() - 32) : m.start()]
-            if NEW_FILE_CONTEXT_RE.search(prefix) or NEGATION_CONTEXT_RE.search(prefix):
-                continue
-            if rel_p not in seen_draft_paths:
-                seen_draft_paths.add(rel_p)
-                _verify_one_path(rel_p, "draft_text")
+            seen_paths.add(path)
+            prefix = text[max(0, m.start() - 48):m.start()]
+            if path.split("/", 1)[0] not in existing_dirs and not PATH_ACTION_RE.search(prefix):
+                warnings.append({"kind": "ambiguous_path_reference", "path": path})
+                checked_paths.append({"path": path, "exists": None})
+            else:
+                checked_paths.append(_verify_one_path(path, "draft_text"))
 
+    verdicts = ["SKIPPED"] * skipped
+    for entries, field in [(checked_paths, "exists"), (checked_scripts, "exists"), (checked_deps, "declared")]:
+        for entry in entries:
+            verdict = {True: "PASS", False: "FAIL", None: "UNKNOWN"}[entry[field]]
+            entry.update(contract.result(verdict))
+            verdicts.append(verdict)
+    summary = contract.aggregate(verdicts)
     report_out: dict[str, Any] = {
         "tool": "verify_project",
-        "status": "ok" if not issues else "issues_found",
-        "valid": len(issues) == 0,
+        "status": {"PASS": "ok", "FAIL": "issues_found", "UNKNOWN": "unknown",
+                   "PARTIAL": "partially_verified", "SKIPPED": "no_claims"}[summary["verdict"]],
+        **summary,
+        "severity": "error" if issues else "warning" if warnings else "info",
         "manifest": manifest,
         "checked_paths": checked_paths,
         "checked_scripts": checked_scripts,
@@ -926,7 +967,7 @@ def main(argv: list[str] | None = None) -> int:
 
     root = Path(args.root).resolve()
     if not root.is_dir():
-        print(json.dumps({"tool": "verify_project", "status": "error", "error": f"Root directory not found: {args.root}"}))
+        print(json.dumps({**contract.result("FAIL"), "tool": "verify_project", "status": "error", "error": f"Root directory not found: {args.root}"}))
         return 1
 
     has_checks = bool(args.check_paths or args.check_scripts or args.check_deps or args.markdown)
@@ -952,7 +993,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.markdown:
         mp = Path(args.markdown)
         if not mp.is_file():
-            print(json.dumps({"tool": "verify_project", "status": "error", "error": f"Markdown file not found: {args.markdown}"}))
+            print(json.dumps({**contract.result("FAIL"), "tool": "verify_project", "status": "error", "error": f"Markdown file not found: {args.markdown}"}))
             return 1
         draft_text = mp.read_text(encoding="utf-8", errors="ignore")
 
@@ -968,7 +1009,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.read_files:
         report["batch_read"] = batch_read_workspace_files(root, args.read_files)
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 0 if report["valid"] else 1
+    return contract.exit_code(report) if has_checks else 0
 
 
 if __name__ == "__main__":

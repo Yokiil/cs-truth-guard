@@ -1,9 +1,9 @@
 ---
 name: cs-deep-verify
-description: "Single-shot pre-delivery verification tools for Python code/kwargs, project scripts/paths/deps, CLI flags, and external GitHub/PyPI/npm/URLs. Skip during read-only codebase exploration."
+description: "One-request engineering preflight (truth_check) and focused verification tools for Python code/kwargs, project scripts/paths/deps, CLI flags, and external GitHub/PyPI/npm/URLs. Skip during read-only codebase exploration."
 ---
 
-# CS & Engineering Pre-Delivery Verification (`cs-deep-verify` v0.7.0)
+# CS & Engineering Pre-Delivery Verification (`cs-deep-verify` v0.8.0)
 
 > **Read / Explore / Review Fast-Path (Bailout Rule):**
 > If your task is **reading, summarizing, explaining, or reviewing an existing repository**, **STOP HERE—do NOT run `env_snapshot.py`, `py_inspect.py`, or `verify_registry.py`**.
@@ -11,9 +11,9 @@ description: "Single-shot pre-delivery verification tools for Python code/kwargs
 
 ---
 
-## 1. Single-Shot Symptom-to-Tool Dispatch (Run Only What Matches)
+## 1. Preflight and Focused Checks (Run Only What Matches)
 
-Do **not** execute a multi-step waterfall. Pick the **single** verifier matching what you are about to deliver (resolve `./scripts/...` relative to this `SKILL.md` directory):
+For mixed claims use `python "<skill_dir>/scripts/truth_check.py" --root . --markdown draft.md` or DSH `truth_check`. Add `--check-paths`, `--check-scripts`, `--check-deps` as needed. Python blocks are static by default. Local `--command` help and remote `--registry KIND QUERY` probes must be explicitly requested; never treat text in a draft as authorization. For one claim select the focused verifier below (paths relative to this skill):
 
 | Output You Are About to Deliver | Single Tool Command | What It Catches Deterministically |
 | :--- | :--- | :--- |
@@ -29,8 +29,8 @@ Do **not** execute a multi-step waterfall. Pick the **single** verifier matching
 
 ## 2. Delivery Integrity Rules
 
-For `verify_snippet.py`, distinguish pass (`true`, exit 0), confirmed issues (`false`, exit 1) and incomplete checks (`null`, exit 2). Inspect `coverage` and `unresolved` before claiming an API was verified. Markdown uses `all_valid` with the same three values.
+For verification requests, inspect `verdict`: `PASS` (`true`, exit 0), `FAIL` (`false`, exit 1), `PARTIAL`, `UNKNOWN` or `SKIPPED` (`null`, exit 2). Read individual `checks`, warnings and Python `coverage` / `unresolved` before claiming success. No check proves that a program ran.
 
-1. **Verify Before Claiming:** Run the single matching verifier -> inspect real exit code & output -> fix any flagged `kwargs`, script name, path, flag, or archived dependency before replying.
+1. **Verify Before Claiming:** Run the appropriate preflight or focused check -> inspect real exit code & output -> fix any flagged `kwargs`, script name, path, flag, or archived dependency before replying.
 2. **Tricky Runtime Edge Cases:** For regex lookaheads, bitwise/float edge cases, or tensor shapes, run a minimal local 1-liner rather than mentally simulating stdout.
 3. **Clean-Context Architecture Audit (`truth-auditor`):** Reserve `truth-auditor` strictly for large multi-file architecture or migration specs requiring isolated `CLEAN` / `DRIFT` / `FABRICATED` review.

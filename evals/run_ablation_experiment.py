@@ -138,7 +138,7 @@ def compute_trial_fingerprint(
         "use_stop_hook": group == "G3_Full_Guard",
     }
     if use_tools:
-        sources = [PY_INSPECT_SCRIPT, VERIFY_REGISTRY_SCRIPT]
+        sources = [PY_INSPECT_SCRIPT, VERIFY_REGISTRY_SCRIPT, PY_INSPECT_SCRIPT.with_name("truth_contract.py")]
         if group == "G3_Full_Guard":
             sources.extend([STOP_GUARD_SCRIPT, PY_INSPECT_SCRIPT.with_name("verify_project.py"),
                             PY_INSPECT_SCRIPT.with_name("verify_snippet.py")])

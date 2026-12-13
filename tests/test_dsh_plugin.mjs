@@ -104,7 +104,7 @@ function createMockCordisContext() {
   };
 }
 
-test('DSH Cordis plugin v0.7.0 registers 6 engineering tools, skill, /truth command, root-only sentinel, and disposes cleanly', async () => {
+test('DSH Cordis plugin v0.8.0 registers 7 engineering tools, skill, /truth command, root-only sentinel, and disposes cleanly', async () => {
   const mock = createMockCordisContext();
   assert.equal(plugin.name, 'cs-truth-guard');
   plugin.apply(mock.ctx, {});
@@ -112,6 +112,7 @@ test('DSH Cordis plugin v0.7.0 registers 6 engineering tools, skill, /truth comm
   assert.deepEqual(
     [...mock.registeredTools.keys()].sort(),
     [
+      'truth_check',
       'truth_env_snapshot',
       'truth_inspect_python',
       'truth_verify_cli_flags',
@@ -133,8 +134,20 @@ test('DSH Cordis plugin v0.7.0 registers 6 engineering tools, skill, /truth comm
   const statusReply = await mock.registeredCommands.get('truth').handler({ rawInput: 'status' });
   assert.equal(statusReply.kind, 'success');
   const statusObj = JSON.parse(statusReply.text);
-  assert.equal(statusObj.version, '0.7.0');
-  assert.equal(statusObj.tools.length, 6);
+  assert.equal(statusObj.version, '0.8.0');
+  assert.equal(statusObj.tools.length, 7);
+
+  const quickCheck = await mock.registeredCommands.get('truth').handler({ rawInput: 'check 运行 `npm run missing`', cwd: REPO_ROOT });
+  assert.equal(JSON.parse(quickCheck.text).verdict, 'FAIL');
+  const mixed = await mock.registeredTools.get('truth_check').execute({
+    draft: '长草稿'.repeat(14000) + '\n运行 `npm run test:dsh`，查看 `dsh/index.js`。',
+    code: 'import json; json.dumps(**opts)',
+  }, { cwd: REPO_ROOT });
+  assert.equal(mixed.verdict, 'PARTIAL');
+  assert.equal(mixed.valid, null);
+  assert.equal(mixed.summary.PASS, 1);
+  assert.equal(mixed.summary.UNKNOWN, 1);
+  assert.equal(mixed.checks[0].pure_static, true);
 
   const projReply = await mock.registeredCommands.get('truth').handler({ rawInput: `project ${REPO_ROOT}` });
   assert.equal(projReply.kind, 'success');
@@ -235,6 +248,10 @@ test('DSH Cordis plugin v0.7.0 registers 6 engineering tools, skill, /truth comm
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ws-test-'));
   try {
     fs.writeFileSync(path.join(tmpWs, 'local_helper_mod.py'), 'def run_job(task_id: str, retries: int = 3): return task_id\n', 'utf8');
+    const preflight = await mock.registeredTools.get('truth_check').execute(
+      { check_paths: ['local_helper_mod.py'] }, { cwd: tmpWs },
+    );
+    assert.equal(preflight.verdict, 'PASS');
     // Verify `execution.cwd` routes `truth_inspect_python` to the caller's workspace rather than plugin root
     const astInWs = await mock.registeredTools.get('truth_inspect_python').execute(
       { ast_file: 'local_helper_mod.py' },

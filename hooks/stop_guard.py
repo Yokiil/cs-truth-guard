@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional Stop-lifecycle engineering & citation verification gate for cs-truth-guard (v0.7.0).
+"""Optional Stop-lifecycle engineering & citation verification gate for cs-truth-guard (v0.8.0).
 
 Scope & Guarantees (Practical CS Project First):
 1. **Python Code Block Pre-Delivery Gate (Zero-Import Pure Static)**:
@@ -53,20 +53,6 @@ def _load_helper_script(mod_name: str, filename: str):
 
 _verify_snippet = _load_helper_script("verify_snippet", "verify_snippet.py")
 _verify_project = _load_helper_script("verify_project", "verify_project.py")
-
-FENCED_PYTHON_BLOCK_RE = re.compile(
-    r"```(?:python|py)\s*\r?\n(?P<code>.*?)```",
-    re.IGNORECASE | re.DOTALL,
-)
-INTENTIONAL_BAD_SNIPPET_CONTEXT_RE = re.compile(
-    r"(?:错误(?:示例|写法|代码|用法)?|反例|不要(?:写|用|这样)|报错|异常|修改前|问题代码|"
-    r"wrong|incorrect|invalid|broken|anti[- ]pattern|bad\s+example|raises?\s+\w*Error)[^\n`]{0,50}$",
-    re.IGNORECASE,
-)
-INTENTIONAL_BAD_SNIPPET_BODY_RE = re.compile(
-    r"#\s*(?:❌|✗|BAD|WRONG|ERROR|SyntaxError|TypeError|AttributeError|ImportError)\b",
-    re.IGNORECASE,
-)
 
 ARXIV_ID_CORE = r"(?:\d{4}\.\d{4,5}|[a-z\-]+(?:\.[a-z]{2})?/\d{7})"
 ARXIV_STRIP_VERSION_RE = re.compile(rf"^(?:https?://(?:export\.)?arxiv\.org/(?:abs|pdf)/)?(?:arxiv:)?(?P<id>{ARXIV_ID_CORE})(?:v\d+)?(?:\.pdf)?$", re.IGNORECASE)
@@ -375,10 +361,8 @@ def _check_engineering_code_and_project_claims(
 
     # 1. Pure-static Python fenced block verification (SyntaxError + stdlib bad symbols/kwargs)
     stdlib_names = _verify_snippet.STDLIB_NAMES
-    for idx, m in enumerate(FENCED_PYTHON_BLOCK_RE.finditer(assistant_text), 1):
-        code_body = m.group("code")
-        leading_ctx = assistant_text[max(0, m.start() - 90) : m.start()]
-        if INTENTIONAL_BAD_SNIPPET_CONTEXT_RE.search(leading_ctx) or INTENTIONAL_BAD_SNIPPET_BODY_RE.search(code_body):
+    for idx, code_body, skip in _verify_snippet.iter_python_blocks(assistant_text):
+        if skip:
             continue
         res = _verify_snippet.verify_python_code(code_body, pure_static=True, sibling_envs=[])
         if res["status"] == "syntax_error":

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-candidate-execution Python snippet syntax, import, attribute & call-signature verifier (v0.7.0).
+"""Zero-candidate-execution Python snippet syntax, import, attribute & call-signature verifier (v0.8.0).
 
 Catches common LLM code-generation hallucinations BEFORE handing a script to the user,
 without executing a single line of the candidate snippet:
@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import builtins
+from collections import Counter
 import difflib
 import importlib
 import importlib.machinery
@@ -40,6 +42,13 @@ from pathlib import Path
 import re
 import sys
 from typing import Any
+
+
+# Standalone CLI and file-based host loaders need the same bundled contract.
+_contract_spec = importlib.util.spec_from_file_location("truth_contract", Path(__file__).with_name("truth_contract.py"))
+assert _contract_spec is not None and _contract_spec.loader is not None
+contract = importlib.util.module_from_spec(_contract_spec)
+_contract_spec.loader.exec_module(contract)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PY_INSPECT_PATH = SCRIPT_DIR / "py_inspect.py"
@@ -58,8 +67,8 @@ STDLIB_NAMES: set[str] = set(getattr(sys, "stdlib_module_names", ())) | set(sys.
 # Stdlib wrappers that accept `**kwargs` purely to forward them to a closed-signature target class.
 # Entry format: callable_dotted -> (delegate_dotted, bypass_keywords_that_allow_custom_kwargs)
 FORWARDED_KWARGS_TARGETS: dict[str, tuple[str, set[str]]] = {
-    "json.dumps": ("json.JSONEncoder", {"cls"}),
-    "json.dump": ("json.JSONEncoder", {"cls"}),
+    "json.dumps": ("json.encoder.JSONEncoder", {"cls"}),
+    "json.dump": ("json.encoder.JSONEncoder", {"cls"}),
     "subprocess.run": ("subprocess.Popen", set()),
     "subprocess.call": ("subprocess.Popen", set()),
     "subprocess.check_call": ("subprocess.Popen", set()),
@@ -67,8 +76,25 @@ FORWARDED_KWARGS_TARGETS: dict[str, tuple[str, set[str]]] = {
 }
 
 
+BAD_EXAMPLE_RE = re.compile(
+    r"(?:反例|错误(?:示例|写法|代码|用法)|不要(?:写|用|这样)|修改前|问题代码|"
+    r"\b(?:wrong|incorrect|invalid|broken|anti[- ]pattern|bad example)\b)"
+    r"[^。；;\n`]{0,40}\s*$", re.IGNORECASE,
+)
+BAD_MARKER_RE = re.compile(r"#\s*(?:❌|✗|(?:BAD|WRONG|SyntaxError|TypeError|AttributeError|ImportError)\b)", re.I)
+
+
+def iter_python_blocks(text: str):
+    """Keep the original block number and distinguish examples from recommendations."""
+    for i, match in enumerate(FENCED_PYTHON_RE.finditer(text), 1):
+        code = match.group("code")
+        context = text[max(0, match.start() - 90):match.start()].rstrip()
+        skip = bool(BAD_EXAMPLE_RE.search(context) or BAD_MARKER_RE.search(code))
+        yield i, code, skip
+
+
 def extract_markdown_python_blocks(md_text: str) -> list[str]:
-    return [m.group("code") for m in FENCED_PYTHON_RE.finditer(md_text)]
+    return [code for _, code, skip in iter_python_blocks(md_text) if not skip]
 
 
 def _static_find_spec(dotted_module: str, search_paths: list[str]) -> importlib.machinery.ModuleSpec | None:
@@ -77,7 +103,7 @@ def _static_find_spec(dotted_module: str, search_paths: list[str]) -> importlib.
         dotted_module = os.path.__name__
     parts = dotted_module.split(".")
     if parts[0] in sys.builtin_module_names:
-        return importlib.machinery.ModuleSpec(parts[0], None)
+        return importlib.machinery.ModuleSpec(parts[0], None) if len(parts) == 1 else None
 
     curr_paths: list[str] | None = search_paths
     spec: importlib.machinery.ModuleSpec | None = None
@@ -93,15 +119,8 @@ def _static_find_spec(dotted_module: str, search_paths: list[str]) -> importlib.
     return spec
 
 
-def _static_exports_from_py_file(py_file: Path) -> set[str] | None:
-    """Extract top-level defined/imported names from a .py source file without executing it."""
-    if not py_file.is_file() or py_file.suffix.lower() not in (".py", ".pyi"):
-        return None
-    try:
-        tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
-    except Exception:
-        return None
-
+def _static_exports(tree: ast.Module) -> set[str] | None:
+    """Extract unambiguous top-level names without importing a target module."""
     names: set[str] = set()
     has_dynamic_getattr = False
     has_star_import = False
@@ -131,19 +150,12 @@ def _static_exports_from_py_file(py_file: Path) -> set[str] | None:
     return names
 
 
-def _static_callable_spec_from_py_file(
-    py_file: Path,
+def _static_callable_spec(
+    tree: ast.Module,
     symbol_name: str,
     method_name: str | None = None,
 ) -> dict[str, Any] | None:
-    """Extract parameter spec from a pure-Python `.py`/`.pyi` file AST without importing it."""
-    if not py_file.is_file() or py_file.suffix.lower() not in (".py", ".pyi"):
-        return None
-    try:
-        tree = ast.parse(py_file.read_text(encoding="utf-8", errors="ignore"))
-    except Exception:
-        return None
-
+    """Extract a signature from a parsed source tree, never executing defaults."""
     target_fn: ast.FunctionDef | ast.AsyncFunctionDef | None = None
     is_method_on_class = False
     is_staticmethod = False
@@ -266,7 +278,7 @@ def verify_python_code(
     except SyntaxError as exc:
         return {
             "status": "syntax_error",
-            "valid": False,
+            **contract.result("FAIL"),
             "syntax_error": {
                 "line": exc.lineno,
                 "offset": exc.offset,
@@ -281,6 +293,9 @@ def verify_python_code(
                 }
             ],
         }
+
+    if not tree.body:
+        return {"status": "empty_snippet", **contract.result("SKIPPED"), "issues": [], "warnings": []}
 
     cached_envs: list[dict[str, str]] | None = sibling_envs
 
@@ -375,8 +390,21 @@ def verify_python_code(
         return "missing"
 
     @cache
-    def _exports(path: Path) -> set[str] | None:
-        return _static_exports_from_py_file(path)
+    def _source_tree(module: str) -> ast.Module | None:
+        spec = _static_find_spec(module, isolated_paths)
+        if not spec or not spec.origin or not spec.origin.endswith((".py", ".pyi")):
+            return None
+        try:
+            return ast.parse(Path(spec.origin).read_text(encoding="utf-8", errors="ignore"))
+        except (SyntaxError, OSError):
+            return None
+
+    @cache
+    def _exports(module: str) -> set[str] | None:
+        source = _source_tree(module)
+        return _static_exports(source) if source is not None else None
+
+    unchecked_symbols: dict[str, int] = {}
 
     def _check_symbol_on_target(parent_dotted: str, attr_name: str, lineno: int, origin_kind: str) -> None:
         if attr_name == "*":
@@ -388,20 +416,19 @@ def verify_python_code(
             spec = _static_find_spec(full_dotted, isolated_paths)
             if spec is not None:
                 return
-            parent_spec = _static_find_spec(parent_dotted, isolated_paths)
-            if parent_spec and parent_spec.origin and parent_spec.origin.endswith((".py", ".pyi")):
-                exports = _exports(Path(parent_spec.origin))
-                if exports is not None and attr_name not in exports:
+            exports = _exports(parent_dotted)
+            if exports is not None:
+                if attr_name not in exports:
                     close = difflib.get_close_matches(attr_name, sorted(exports), n=6, cutoff=0.45)
-                    issues.append(
-                        {
-                            "kind": origin_kind,
-                            "line": lineno,
-                            "symbol": full_dotted,
-                            "missing_attribute": attr_name,
-                            "closest_real_attributes": close,
-                        }
-                    )
+                    issues.append({
+                        "kind": origin_kind,
+                        "line": lineno,
+                        "symbol": full_dotted,
+                        "missing_attribute": attr_name,
+                        "closest_real_attributes": close,
+                    })
+                return
+            unchecked_symbols[full_dotted] = lineno
             return
 
         # 2. CWD-isolated reflection via py_inspect (handles C-extensions, class methods, dynamic exports)
@@ -417,8 +444,23 @@ def verify_python_code(
                     "closest_real_attributes": res.get("closest_real_attributes", []),
                 }
             )
+        elif res["status"] != "found":
+            unchecked_symbols[full_dotted] = lineno
 
     nodes = list(ast.walk(tree))
+    # Without a full scope graph, never assign a signature to a name that
+    # could instead be a parameter, reassignment, or another definition.
+    bindings: Counter[str] = Counter()
+    for node in nodes:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bindings[node.name] += 1
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            bindings[node.id] += 1
+        elif isinstance(node, ast.arg):
+            bindings[node.arg] += 1
+        elif isinstance(node, ast.alias):
+            bindings[node.asname or node.name.split(".")[0]] += 1
+
     # Pass 1: Walk all Import and ImportFrom nodes anywhere in AST
     for node in nodes:
         if isinstance(node, ast.Import):
@@ -432,7 +474,7 @@ def verify_python_code(
                         alias_to_target[bound_name] = target_mod
         elif isinstance(node, ast.ImportFrom):
             if node.level and node.level > 0:
-                # Relative package import inside multi-file package
+                warnings.append({"kind": "relative_import_unresolved", "line": node.lineno})
                 continue
             if not node.module:
                 continue
@@ -444,6 +486,8 @@ def verify_python_code(
                     bound_name = alias.asname or alias.name
                     if alias.name != "*" and bound_name not in locally_shadowed:
                         alias_to_target[bound_name] = f"{node.module}.{alias.name}"
+
+    alias_to_target = {key: value for key, value in alias_to_target.items() if bindings[key] == 1}
 
     # Pass 2: Check 1-hop attribute lookups on imported modules/classes (e.g., `json.dump_string`, `BaseModel.model_to_json`)
     seen_attr_checks: set[tuple[str, str, int]] = set()
@@ -486,37 +530,52 @@ def verify_python_code(
                     local_subclass_map[node.name] = (base_dotted, defined_methods)
                     break
 
+    @cache
+    def _live(target: str):
+        return _resolve_live_object_isolated(target, allow_cwd=allow_cwd, cwd=work_dir)
+
+    @cache
+    def _is_class(target: str) -> bool:
+        if not pure_static:
+            resolved = _live(target)
+            return resolved is not None and inspect.isclass(resolved[1])
+        module, _, name = target.rpartition(".")
+        source = _source_tree(module) if module else None
+        return source is not None and any(
+            isinstance(n, ast.ClassDef) and n.name == name and not n.decorator_list for n in source.body
+        )
+
     def _resolve_constructor_class(call_func: ast.AST) -> tuple[str, set[str]] | None:
+        # A factory's return value is not an instance of the function itself.
+        target = None
         if isinstance(call_func, ast.Name):
             if call_func.id in local_subclass_map:
-                return local_subclass_map[call_func.id]
-            if call_func.id in alias_to_target:
-                return (alias_to_target[call_func.id], set())
+                base, overrides = local_subclass_map[call_func.id]
+                return (base, overrides) if _is_class(base) else None
+            target = alias_to_target.get(call_func.id)
         elif isinstance(call_func, ast.Attribute) and isinstance(call_func.value, ast.Name):
-            if call_func.value.id in alias_to_target:
-                return (f"{alias_to_target[call_func.value.id]}.{call_func.attr}", set())
-        return None
+            module = alias_to_target.get(call_func.value.id)
+            if module:
+                target = f"{module}.{call_func.attr}"
+        return (target, set()) if target and _is_class(target) else None
 
-    assign_counts: dict[str, int] = {}
     candidate_instances: dict[str, tuple[str, set[str]]] = {}
     for node in nodes:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             var_name = node.targets[0].id
-            assign_counts[var_name] = assign_counts.get(var_name, 0) + 1
             if isinstance(node.value, ast.Call):
                 cls_info = _resolve_constructor_class(node.value.func)
                 if cls_info is not None:
                     candidate_instances[var_name] = cls_info
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
             var_name = node.target.id
-            assign_counts[var_name] = assign_counts.get(var_name, 0) + 1
             if isinstance(node.value, ast.Call):
                 cls_info = _resolve_constructor_class(node.value.func)
                 if cls_info is not None:
                     candidate_instances[var_name] = cls_info
 
     instance_var_to_class: dict[str, tuple[str, set[str]]] = {
-        k: v for k, v in candidate_instances.items() if assign_counts.get(k, 0) == 1
+        k: v for k, v in candidate_instances.items() if bindings[k] == 1
     }
 
     already_missing_symbols = {
@@ -524,19 +583,26 @@ def verify_python_code(
         for it in issues
     }
 
+    local_functions = {
+        n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and bindings[n.name] == 1
+    }
+
     @cache
     def _signature(target: str, implicit_self: bool = False) -> tuple[inspect.Signature, bool] | None:
+        if target in local_functions:
+            info = _static_callable_spec(tree, target)
+            return (info["signature"], False) if info else None
         if pure_static:
             parts = target.split(".")
             for idx in range(len(parts) - 1, max(0, len(parts) - 3), -1):
-                spec = _static_find_spec(".".join(parts[:idx]), isolated_paths)
-                if spec and spec.origin and spec.origin.endswith((".py", ".pyi")):
-                    info = _static_callable_spec_from_py_file(Path(spec.origin), *parts[idx:])
+                source = _source_tree(".".join(parts[:idx]))
+                if source is not None:
+                    info = _static_callable_spec(source, *parts[idx:])
                     if info:
                         return info["signature"], implicit_self and info["is_unbound_instance_method"]
             return None
 
-        resolved = _resolve_live_object_isolated(target, allow_cwd=allow_cwd, cwd=work_dir)
+        resolved = _live(target)
         if resolved is None:
             return None
         parent, obj, attr = resolved
@@ -611,6 +677,7 @@ def verify_python_code(
 
     # Pass 3: Validate `ast.Call` keyword arguments & arity on imported functions, classes, and instances
     checked_calls_count = 0
+    skipped_builtins = 0
     unresolved: list[dict[str, Any]] = []
     for node in nodes:
         if not isinstance(node, ast.Call):
@@ -620,6 +687,8 @@ def verify_python_code(
 
         if isinstance(node.func, ast.Name) and node.func.id in alias_to_target:
             call_target = alias_to_target[node.func.id]
+        elif isinstance(node.func, ast.Name) and node.func.id in local_functions:
+            call_target = node.func.id
         elif isinstance(node.func, ast.Attribute) and not node.func.attr.startswith("_"):
             if isinstance(node.func.value, ast.Name):
                 base_id = node.func.value.id
@@ -648,7 +717,15 @@ def verify_python_code(
                     implicit_self = True
 
         if not call_target:
+            if isinstance(node.func, ast.Name) and node.func.id in vars(builtins) and node.func.id not in locally_shadowed:
+                skipped_builtins += 1
+                continue
+            symbol = getattr(node.func, "id", None) or getattr(node.func, "attr", "<dynamic>")
+            reason = "receiver_type_unknown" if isinstance(node.func, ast.Attribute) else "call_target_unknown"
+            unresolved.append({"symbol": symbol, "line": node.lineno, "reason": reason})
             continue
+        # Signature lookup below covers the same symbol or records it as unresolved.
+        unchecked_symbols.pop(call_target, None)
         if call_target in already_missing_symbols or any(
             it.get("symbol") == call_target and it.get("kind") == "attribute_not_found_on_imported_symbol"
             for it in issues
@@ -662,15 +739,20 @@ def verify_python_code(
         else:
             checked_calls_count += 1
 
+    warnings.extend({"kind": "symbol_unresolved", "symbol": name, "line": line}
+                    for name, line in unchecked_symbols.items())
     if issues:
-        status, valid = "issues_found", False
+        status, verdict = "issues_found", "FAIL"
     elif unresolved or warnings:
-        status, valid = ("partially_verified" if checked_calls_count else "unknown"), None
+        status, verdict = ("partially_verified", "PARTIAL") if checked_calls_count else ("unknown", "UNKNOWN")
+    elif skipped_builtins and not checked_calls_count:
+        status, verdict = "no_supported_calls", "SKIPPED"
     else:
-        status, valid = "ok", True
+        status, verdict = "ok", "PASS"
     return {
         "status": status,
-        "valid": valid,
+        **contract.result(verdict),
+        "skipped_builtin_calls": skipped_builtins,
         "coverage": {
             "calls_detected": checked_calls_count + len(unresolved),
             "calls_checked": checked_calls_count,
@@ -705,24 +787,24 @@ def main(argv: list[str] | None = None) -> int:
     if args.markdown:
         md_path = Path(args.markdown)
         if not md_path.is_file():
-            print(json.dumps({"status": "error", "error": f"Markdown file not found: {args.markdown}"}))
+            print(json.dumps({**contract.result("FAIL"), "status": "error", "error": f"Markdown file not found: {args.markdown}"}))
             return 1
-        blocks = extract_markdown_python_blocks(md_path.read_text(encoding="utf-8"))
-        results = [
-            {"block_index": idx, **verify_python_code(blk, allow_cwd=args.allow_cwd, pure_static=args.pure_static)}
-            for idx, blk in enumerate(blocks)
-        ]
-        verdicts = [r["valid"] for r in results]
-        all_valid = False if False in verdicts else (True if verdicts and all(verdicts) else None)
-        print(json.dumps({"markdown_file": str(md_path), "blocks_checked": len(blocks), "all_valid": all_valid, "results": results}, ensure_ascii=False, indent=2))
-        return 2 if all_valid is None else int(not all_valid)
+        results = []
+        for idx, code, skip in iter_python_blocks(md_path.read_text(encoding="utf-8")):
+            check = ({"status": "counterexample", **contract.result("SKIPPED")} if skip else
+                     verify_python_code(code, allow_cwd=args.allow_cwd, pure_static=args.pure_static))
+            results.append({"block_index": idx - 1, **check})
+        report = contract.aggregate(r["verdict"] for r in results)
+        print(json.dumps({**report, "markdown_file": str(md_path), "blocks_checked": len(results) - report["summary"]["SKIPPED"],
+                          "all_valid": report["valid"], "results": results}, ensure_ascii=False, indent=2))
+        return contract.exit_code(report)
 
     if args.code:
         source_code = args.code
     elif args.file:
         fp = Path(args.file)
         if not fp.is_file():
-            print(json.dumps({"status": "error", "error": f"File not found: {args.file}"}))
+            print(json.dumps({**contract.result("FAIL"), "status": "error", "error": f"File not found: {args.file}"}))
             return 1
         source_code = fp.read_text(encoding="utf-8")
     else:
@@ -730,7 +812,7 @@ def main(argv: list[str] | None = None) -> int:
 
     report = verify_python_code(source_code, allow_cwd=args.allow_cwd, pure_static=args.pure_static)
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    return 2 if report["valid"] is None else int(not report["valid"])
+    return contract.exit_code(report)
 
 
 if __name__ == "__main__":

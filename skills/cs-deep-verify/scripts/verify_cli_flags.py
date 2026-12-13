@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Non-destructive CLI command & PowerShell cmdlet flag verifier (v0.7.0).
+"""Non-destructive CLI command & PowerShell cmdlet flag verifier (v0.8.0).
 
 Catches hallucinated command-line flags (e.g., `git log --only-merged-prs`,
 `pytest --fast-fail`, or invalid PowerShell `-ParameterName`) by comparing flags
@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,13 @@ import shutil
 import subprocess
 import sys
 from typing import Any
+
+
+# Standalone CLI and file-based host loaders need the same bundled contract.
+_contract_spec = importlib.util.spec_from_file_location("truth_contract", Path(__file__).with_name("truth_contract.py"))
+assert _contract_spec is not None and _contract_spec.loader is not None
+contract = importlib.util.module_from_spec(_contract_spec)
+_contract_spec.loader.exec_module(contract)
 
 POWERSHELL_CMDLET_RE = re.compile(r"^[A-Za-z]+-[A-Za-z][A-Za-z0-9]*$")
 SAFE_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
@@ -121,14 +129,17 @@ def _verify_powershell_cmdlet(cmdlet: str, tokens: list[str]) -> dict[str, Any]:
         check=False,
     )
     out = (proc.stdout or "").strip()
-    if not out or out == "NOT_FOUND":
+    if not out or proc.returncode != 0:
+        return {"command": cmdlet, "status": "help_unavailable"}
+    if out == "NOT_FOUND":
         return {
             "command": cmdlet,
             "kind": "powershell_cmdlet",
             "status": "command_not_found",
-            "valid": False,
         }
 
+    if not used_params:
+        return {"command": cmdlet, "status": "ok_no_flags_used"}
     raw_list = json.loads(out)
     if isinstance(raw_list, str):
         raw_list = [raw_list]
@@ -154,7 +165,6 @@ def _verify_powershell_cmdlet(cmdlet: str, tokens: list[str]) -> dict[str, Any]:
         "command": cmdlet,
         "kind": "powershell_cmdlet",
         "status": "ok" if not unknown else "unknown_flags_detected",
-        "valid": len(unknown) == 0,
         "verified_flags": verified,
         "unknown_flags": unknown,
     }
@@ -194,18 +204,26 @@ def _collect_cli_help_text(binary: str, subcmd: str | None) -> str:
     return "\n".join(collected)
 
 
+@contract.by_status(
+    passed={"ok"},
+    failed={"unknown_flags_detected", "binary_not_installed", "command_not_found", "empty_command", "parse_error"},
+    skipped=("ok_no_flags_used",),
+)
 def verify_command_flags(command_line: str) -> dict[str, Any]:
     try:
         tokens = _split_first_segment(command_line)
     except ValueError as exc:
-        return {"command_line": command_line, "status": "parse_error", "valid": False, "error": str(exc)}
+        return {"command_line": command_line, "status": "parse_error", "error": str(exc)}
 
     if not tokens:
-        return {"command_line": command_line, "status": "empty_command", "valid": False}
+        return {"command_line": command_line, "status": "empty_command"}
 
     cmd0 = tokens[0].strip("\"'")
     if os.name == "nt" and POWERSHELL_CMDLET_RE.match(cmd0) and not shutil.which(cmd0):
-        return _verify_powershell_cmdlet(cmd0, tokens)
+        try:
+            return _verify_powershell_cmdlet(cmd0, tokens)
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            return {"command": cmd0, "status": "help_unavailable"}
 
     resolved_bin = shutil.which(cmd0)
     if not resolved_bin:
@@ -213,7 +231,6 @@ def verify_command_flags(command_line: str) -> dict[str, Any]:
             "command_line": command_line,
             "binary": cmd0,
             "status": "binary_not_installed",
-            "valid": False,
             "warning": f"Executable '{cmd0}' was not found on local PATH.",
         }
 
@@ -252,20 +269,18 @@ def verify_command_flags(command_line: str) -> dict[str, Any]:
             "binary": bin_stem,
             "subcommand": subcmd,
             "status": "ok_no_flags_used",
-            "valid": True,
             "verified_flags": [],
             "unknown_flags": [],
         }
 
     help_text = _collect_cli_help_text(resolved_bin, subcmd)
-    if not help_text.strip():
+    if not (DOC_LONG_FLAG_RE.search(help_text) or DOC_SHORT_FLAG_RE.search(help_text) or re.search(r"(?<!\w)-[A-Za-z]{2,}", help_text)):
         return {
             "command_line": command_line,
             "binary": bin_stem,
             "subcommand": subcmd,
             "status": "help_unavailable",
-            "valid": True,
-            "note": "Binary produced no -h/--help output; flags could not be statically cross-checked.",
+            "note": "Help contained no recognizable option list; flags could not be statically cross-checked.",
         }
 
     known_long = set(DOC_LONG_FLAG_RE.findall(help_text))
@@ -310,7 +325,6 @@ def verify_command_flags(command_line: str) -> dict[str, Any]:
         "binary": bin_stem,
         "subcommand": subcmd,
         "status": "ok" if not unknown else "unknown_flags_detected",
-        "valid": len(unknown) == 0,
         "known_option_count": len(known_long) + len(known_short),
         "verified_flags": verified,
         "unknown_flags": unknown,
@@ -326,9 +340,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     results = [verify_command_flags(c) for c in args.commands]
-    all_valid = all(r.get("valid", False) for r in results)
-    print(json.dumps({"all_valid": all_valid, "results": results}, ensure_ascii=False, indent=2))
-    return 0 if all_valid else 1
+    report = contract.aggregate(r["verdict"] for r in results)
+    print(json.dumps({**report, "all_valid": report["valid"], "results": results}, ensure_ascii=False, indent=2))
+    return contract.exit_code(report)
 
 
 if __name__ == "__main__":
