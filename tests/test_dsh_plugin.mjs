@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -105,7 +106,7 @@ function createMockCordisContext() {
   };
 }
 
-test('DSH Cordis plugin v0.9.0 registers 8 engineering tools, skill, /truth command, root-only sentinel, and disposes cleanly', async () => {
+test('DSH Cordis plugin v0.9.0 registers 9 engineering tools, skill, /truth command, root-only sentinel, and disposes cleanly', async () => {
   const mock = createMockCordisContext();
   assert.equal(plugin.name, 'cs-truth-guard');
   plugin.apply(mock.ctx, {});
@@ -116,6 +117,7 @@ test('DSH Cordis plugin v0.9.0 registers 8 engineering tools, skill, /truth comm
       'truth_check',
       'truth_env_snapshot',
       'truth_inspect_python',
+      'truth_record',
       'truth_verify_cli_flags',
       'truth_verify_diff',
       'truth_verify_project',
@@ -129,15 +131,18 @@ test('DSH Cordis plugin v0.9.0 registers 8 engineering tools, skill, /truth comm
   assert.notEqual(skillObj.description, '>-');
   assert.ok(mock.registeredCommands.has('truth'));
   assert.ok(mock.promptContexts.has('cs-truth-guard:sentinel'));
-  const sentinelBytes = Buffer.byteLength(mock.promptContexts.get('cs-truth-guard:sentinel').text(), 'utf8');
+  const sentinelText = mock.promptContexts.get('cs-truth-guard:sentinel').text();
+  const sentinelBytes = Buffer.byteLength(sentinelText, 'utf8');
   assert.ok(sentinelBytes < 800, `Expected compact sentinel <800B, got ${sentinelBytes}B`);
+  assert.match(sentinelText, /truth_record/);
 
   // 1. `/truth status`, `/truth project`, and `/truth map` commands
   const statusReply = await mock.registeredCommands.get('truth').handler({ rawInput: 'status' });
   assert.equal(statusReply.kind, 'success');
   const statusObj = JSON.parse(statusReply.text);
   assert.equal(statusObj.version, '0.9.0');
-  assert.equal(statusObj.tools.length, 8);
+  assert.equal(statusObj.tools.length, 9);
+  assert.ok(statusObj.tools.includes('truth_record'));
   assert.equal(statusObj.readWorkerIdleMs, 60_000);
 
   const quickCheck = await mock.registeredCommands.get('truth').handler({ rawInput: 'check 运行 `npm run missing`', cwd: REPO_ROOT });
@@ -354,4 +359,91 @@ test('read session recovers from idle expiry, supports cancellation and closes o
     reader.dispose();
   }
   await assert.rejects(read(), /cancelled/);
+});
+
+test('truth_record tool and /truth record command record baselines/tests and reject unsafe runners or args', async () => {
+  const mock = createMockCordisContext();
+  plugin.apply(mock.ctx, {});
+  const recorder = mock.registeredTools.get('truth_record');
+  const checker = mock.registeredTools.get('truth_check');
+  const slash = mock.registeredCommands.get('truth');
+
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-record-test-'));
+  try {
+    execFileSync('git', ['init', '-q', tmpRepo]);
+
+    // 1. Reject arbitrary shell commands, disallowed flags, --root injection, extra build args, and path traversal
+    for (const badCall of [
+      { runner: 'bash' },
+      { runner: 'rm -rf /' },
+      { runner: '' },
+      { runner: 'begin', args: ['extra'] },
+      { runner: 'npm-build', args: ['--watch'] },
+      { runner: 'python-build', args: ['--sdist'] },
+      { runner: 'remote', args: ['origin'] },
+      { runner: 'pytest', args: ['--collect-only'] },
+      { runner: 'pytest', args: ['--root', os.tmpdir()] },
+      { runner: 'node-test', args: ['-e', 'process.exit(0)'] },
+      { runner: 'pytest', args: ['../outside_test.py'] },
+      { runner: 'pytest', args: [path.join(tmpRepo, 'abs_test.py')] },
+    ]) {
+      await assert.rejects(recorder.execute(badCall, { cwd: tmpRepo }));
+    }
+
+    const emptySlash = await slash.handler({ rawInput: 'record', cwd: tmpRepo });
+    assert.equal(emptySlash.kind, 'error');
+    const badSlash = await slash.handler({ rawInput: 'record sh -c id', cwd: tmpRepo });
+    assert.equal(badSlash.kind, 'error');
+
+    // 2. Record baseline via `truth_record`, add Python & Node test files, and record selected vs full runs
+    fs.writeFileSync(path.join(tmpRepo, 'preexisting.py'), 'x = 1\n', 'utf8');
+    const beginRes = await recorder.execute({ runner: 'begin' }, { cwd: tmpRepo });
+    assert.equal(beginRes.status, 'baseline_created');
+    assert.match(beginRes.since, /^[0-9a-f]{32}$/);
+
+    fs.mkdirSync(path.join(tmpRepo, 'tests'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tests', 'test_math.py'),
+      'def test_add():\n    assert 2 + 2 == 4\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(tmpRepo, 'tests', 'space case.test.mjs'),
+      "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1, 1));\n",
+      'utf8',
+    );
+
+    const selectedNode = await slash.handler({
+      rawInput: 'record node-test "tests/space case.test.mjs"',
+      cwd: tmpRepo,
+    });
+    assert.equal(selectedNode.kind, 'success');
+    const selectedNodeObj = JSON.parse(selectedNode.text);
+    assert.equal(selectedNodeObj.runner, 'node-test');
+    assert.equal(selectedNodeObj.scope, 'selected');
+    assert.equal(selectedNodeObj.exit_code, 0);
+    assert.equal(selectedNodeObj.counts.passed, 1);
+
+    // Selected single-file test cannot satisfy an unqualified "All tests passed." claim
+    const overclaim = await checker.execute({ draft: 'All tests passed.', policy: 'strict' }, { cwd: tmpRepo });
+    assert.equal(overclaim.decision, 'revise');
+    assert.equal(overclaim.checks[0].status, 'selected_tests_only');
+
+    // Full pytest run with allowed display flag `-q` records `scope: default` and satisfies strict preflight + file count
+    const fullPytest = await recorder.execute({ runner: 'pytest', args: ['-q'] }, { cwd: tmpRepo });
+    assert.equal(fullPytest.runner, 'pytest');
+    assert.equal(fullPytest.scope, 'default');
+    assert.equal(fullPytest.exit_code, 0);
+    assert.equal(fullPytest.counts.passed, 1);
+
+    const verified = await checker.execute(
+      { since: beginRes.since, draft: 'Changed 2 files. pytest: 1 passed.', policy: 'strict' },
+      { cwd: tmpRepo },
+    );
+    assert.equal(verified.verdict, 'PASS');
+    assert.equal(verified.decision, 'allow');
+  } finally {
+    mock.ctx.disposeAll();
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
 });

@@ -18,14 +18,17 @@ const DSH_COMPACT_SENTINEL = [
   '## CS Truth Guard (Fast-Path)',
   '1. Read/Explore: trust local files. Skip registry/environment probes. Use `truth_verify_project` with `read_files` directly for known paths. For unfamiliar repos combine `repo_map: true` and a few initial files once.',
   '2. Before delivery use `truth_check` for mixed Python/project drafts. Send commands and registry_checks explicitly only if appropriate. For a single claim use the matching verifier.',
-  '3. Use `truth_verify_diff` for changes. For test/build/push claims check evidence. PARTIAL/UNKNOWN/SKIPPED are not proof. Correct errors; never claim unexecuted tests passed; preserve exact numbers and inequalities.',
+  '3. Use `truth_record` (`begin`/`pytest`/`node-test`/`npm-build`/`python-build`/`remote`) when baseline/test/build/push proof is needed, and `truth_verify_diff` for changes. PARTIAL/UNKNOWN/SKIPPED are not proof. Never claim unexecuted tests passed; preserve exact numbers and inequalities.',
 ].join('\n');
 
 const DSH_SKILL_TOOL_NOTE = [
   '',
   '## DSH Native Tools',
-  'Use `truth_check` for combined preflight or a focused tool: `truth_verify_diff`, `truth_verify_project`, `truth_verify_snippet`, `truth_verify_cli_flags`, `truth_inspect_python`, `truth_verify_registry`, `truth_env_snapshot`.',
+  'Use `truth_check` for combined preflight or a focused tool: `truth_verify_diff`, `truth_record`, `truth_verify_project`, `truth_verify_snippet`, `truth_verify_cli_flags`, `truth_inspect_python`, `truth_verify_registry`, `truth_env_snapshot`.',
 ].join('\n');
+
+const RECORD_RUNNERS = ['begin', 'pytest', 'node-test', 'npm-build', 'python-build', 'remote'];
+const ALLOWED_PYTEST_FLAGS = new Set(['-q', '-v', '-rs', '--tb=short', '--tb=no']);
 
 /** Normalize arbitrary values into strict plain JSON accepted by DSH's tool result validator. */
 export function strictJsonValue(value) {
@@ -153,11 +156,13 @@ function runPythonScript(pythonExe, scriptName, args = [], { timeoutMs = 25_000,
       return;
     }
 
+    const childEnv = { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' };
+    delete childEnv.NODE_TEST_CONTEXT;
     const child = spawn(pythonExe, ['-X', 'utf8', scriptPath, ...args], {
       cwd: cwd || REPO_ROOT,
       windowsHide: true,
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
-      env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUTF8: '1' },
+      env: childEnv,
     });
 
     const stdoutChunks = [];
@@ -301,6 +306,73 @@ export function defineTruthGuardTools(cfg, ctx) {
       output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
       async execute({ since, require, policy } = {}, execution) {
         return runCheck({ diff: true, since, require, policy }, execution);
+      },
+    },
+    {
+      name: 'truth_record',
+      description:
+        'Explicitly record a task baseline (`begin`), execute workspace tests/builds (`pytest`, `node-test`, `npm-build`, `python-build`), or observe remote branch state (`remote`) into the local worktree ledger for `truth_verify_diff` and `truth_check`. Never runs arbitrary shell commands.',
+      parameters: {
+        type: 'object',
+        properties: {
+          runner: {
+            type: 'string',
+            enum: ['begin', 'pytest', 'node-test', 'npm-build', 'python-build', 'remote'],
+            description: 'Allowed deterministic recorder runner.',
+          },
+          args: {
+            type: 'array',
+            items: { type: 'string', minLength: 1 },
+            description: 'Optional workspace-relative test paths or allowed pytest display flags (`-q`, `-v`, `-rs`, `--tb=short`, `--tb=no`). Not accepted by `begin`, build runners, or `remote`.',
+          },
+        },
+        required: ['runner'],
+        additionalProperties: false,
+      },
+      output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
+      async execute(rawArgs = {}, execution) {
+        const runner = typeof rawArgs?.runner === 'string' ? rawArgs.runner.trim() : '';
+        if (!RECORD_RUNNERS.includes(runner)) {
+          throw new Error(`Unsupported runner: ${runner || '(empty)'}. Expected one of: ${RECORD_RUNNERS.join(', ')}`);
+        }
+        if (rawArgs?.args !== undefined && !Array.isArray(rawArgs.args)) {
+          throw new Error('`args` must be an array of strings when provided.');
+        }
+        const extraArgs = (rawArgs?.args ?? []).map((item) => {
+          if (typeof item !== 'string') throw new Error('`args` items must be strings.');
+          const trimmed = item.trim();
+          if (!trimmed || trimmed.includes('\0')) {
+            throw new Error('`args` items must be non-empty strings without NUL bytes.');
+          }
+          return trimmed;
+        });
+        const { wsDir, pyExe } = runtimeFor(execution);
+        if (extraArgs.length > 0 && !['pytest', 'node-test'].includes(runner)) {
+          throw new Error(`Runner \`${runner}\` does not accept extra arguments.`);
+        }
+        if (extraArgs.length > 0) {
+          const wsReal = fs.existsSync(wsDir) ? fs.realpathSync(wsDir) : path.resolve(wsDir);
+          for (const arg of extraArgs) {
+            if (runner === 'pytest' && ALLOWED_PYTEST_FLAGS.has(arg)) continue;
+            if (arg.startsWith('-')) {
+              throw new Error('Only workspace-relative test paths and allowed pytest flags (-q, -v, -rs, --tb=short, --tb=no) are accepted.');
+            }
+            const relTarget = arg.split('::', 1)[0];
+            if (!relTarget || path.isAbsolute(relTarget) || /^[A-Za-z]:/.test(relTarget)) {
+              throw new Error('Test paths must be relative to the workspace root.');
+            }
+            const candidate = path.resolve(wsReal, relTarget);
+            const relToWs = path.relative(wsReal, candidate);
+            if (!relToWs || relToWs.startsWith('..') || path.isAbsolute(relToWs)) {
+              throw new Error('Test path escapes workspace root.');
+            }
+          }
+        }
+        return runPythonScript(pyExe, 'truth_record.py', ['--root', wsDir, runner, ...extraArgs], {
+          timeoutMs: Math.max(timeoutMs, 120_000),
+          signal: execution?.signal,
+          cwd: wsDir,
+        });
       },
     },
     {
@@ -635,7 +707,7 @@ export function apply(ctx, config = {}) {
   const fibers = [];
   const agentPromptDisposers = new Map();
 
-  // 1. Register all 8 deterministic verification tools
+  // 1. Register all 9 deterministic verification tools
   ctx.effect(() => {
     const registered = [];
     try {
@@ -673,7 +745,7 @@ export function apply(ctx, config = {}) {
       const command = {
         name: 'truth',
         description: 'CS & Engineering Truth Guard: 查看插件状态、当前工程技术栈清单、项目文件/符号骨架图、本机 Python 快照，或快速核验 CLI 参数 / GitHub / PyPI。',
-        input: { hint: 'status | check <draft> | diff [since] | project [dir] | map [dir] | read <paths> | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>' },
+        input: { hint: 'status | check <draft> | diff [since] | record <begin|pytest|node-test|npm-build|python-build|remote> [test_paths...] | project [dir] | map [dir] | read <paths> | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>' },
         async handler(invocation) {
           try {
             const raw = String(invocation?.rawInput || '').trim();
@@ -695,6 +767,19 @@ export function apply(ctx, config = {}) {
             }
             if (action === 'diff') {
               const res = await toolCatalog.get('truth_verify_diff').execute({ since: rest || undefined }, invocation);
+              return { kind: 'success', text: JSON.stringify(res, null, 2) };
+            }
+            if (action === 'record') {
+              const tokens = [...rest.matchAll(/"([^"]*)"|'([^']*)'|([^\s'"]+)/g)]
+                .map((m) => m[1] ?? m[2] ?? m[3]).filter(Boolean);
+              if (!tokens.length) {
+                throw new Error('用法：/truth record <begin|pytest|node-test|npm-build|python-build|remote> [test_paths...]');
+              }
+              const [runner, ...recArgs] = tokens;
+              const res = await toolCatalog.get('truth_record').execute(
+                { runner: runner.toLowerCase(), args: recArgs.length ? recArgs : undefined },
+                invocation,
+              );
               return { kind: 'success', text: JSON.stringify(res, null, 2) };
             }
             if (action === 'check') {
@@ -740,7 +825,7 @@ export function apply(ctx, config = {}) {
               const res = await toolCatalog.get('truth_verify_cli_flags').execute({ command: rest }, invocation);
               return { kind: 'success', text: JSON.stringify(res, null, 2) };
             }
-            throw new Error('用法：/truth status | check <draft> | diff [since] | project [dir] | map [dir] | read <paths> | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>');
+            throw new Error('用法：/truth status | check <draft> | diff [since] | record <begin|pytest|node-test|npm-build|python-build|remote> [test_paths...] | project [dir] | map [dir] | read <paths> | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>');
           } catch (err) {
             return { kind: 'error', text: String(err?.message ?? err) };
           }
