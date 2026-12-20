@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional Stop-lifecycle engineering & citation verification gate for cs-truth-guard (v0.9.0).
+"""Optional Stop-lifecycle engineering & citation verification gate for cs-truth-guard (v0.10.0).
 
 Scope & Guarantees (Practical CS Project First):
 1. **Python Code Block Pre-Delivery Gate (Zero-Import Pure Static)**:

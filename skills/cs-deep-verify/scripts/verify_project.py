@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Workspace & project manifest, panoramic repo-map, script, dependency & path verifier (v0.9.0).
+"""Workspace & project manifest, panoramic repo-map, script, dependency & path verifier (v0.10.0).
 
 Grounds coding agents in the ACTUAL current repository so generated commands, imports,
 and file references match the project's declared tech stack rather than generic defaults:

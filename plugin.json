@@ -1,9 +1,9 @@
 {
   "name": "cs-truth-guard",
   "displayName": "CS & Engineering Truth Guard",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "repository": "https://github.com/Yokiil/cs-truth-guard",
-  "description": "Engineering delivery guard: Git change review, Python and workspace checks, recorded execution evidence and an optional Stop gate.",
+  "description": "Engineering delivery guard: polyglot Git change review, Python and workspace checks, recorded execution evidence, MCP stdio server and an optional Stop gate.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "请检查当前 Git 工作区变更，并核对交付声明是否有对应的测试和构建记录。不要自动执行构建或推送。",

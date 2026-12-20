@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministic registry, repository, link & academic verifier for cs-truth-guard (v0.9.0).
+"""Deterministic registry, repository, link & academic verifier for cs-truth-guard (v0.10.0).
 
 Supported registries (all zero-dependency, no API key required):
 - `arxiv`: Verify arXiv IDs (modern & legacy `cs/...`) or search exact paper titles.
@@ -55,7 +55,7 @@ _contract_spec.loader.exec_module(contract)
 
 registry_result = contract.by_status(passed={"found", "alive"}, failed={"not_found", "dead_link", "invalid_format"})
 
-USER_AGENT = "cs-truth-guard/0.9.0 (https://github.com/Yokiil/cs-truth-guard)"
+USER_AGENT = "cs-truth-guard/0.10.0 (https://github.com/Yokiil/cs-truth-guard)"
 ATOM_NS = {"a": "http://www.w3.org/2005/Atom"}
 ARXIV_ID_RE = re.compile(
     r"^(?:arxiv:)?(?P<id>\d{4}\.\d{4,5}|[a-z\-]+(?:\.[a-z]{2})?/\d{7})(?:v\d+)?$",

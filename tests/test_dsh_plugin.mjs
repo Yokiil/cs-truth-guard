@@ -106,7 +106,7 @@ function createMockCordisContext() {
   };
 }
 
-test('DSH Cordis plugin v0.9.0 registers 9 engineering tools, skill, /truth command, root-only sentinel, and disposes cleanly', async () => {
+test('DSH Cordis plugin v0.10.0 registers 9 engineering tools, skill, /truth command, root-only sentinel, and disposes cleanly', async () => {
   const mock = createMockCordisContext();
   assert.equal(plugin.name, 'cs-truth-guard');
   plugin.apply(mock.ctx, {});
@@ -135,12 +135,14 @@ test('DSH Cordis plugin v0.9.0 registers 9 engineering tools, skill, /truth comm
   const sentinelBytes = Buffer.byteLength(sentinelText, 'utf8');
   assert.ok(sentinelBytes < 800, `Expected compact sentinel <800B, got ${sentinelBytes}B`);
   assert.match(sentinelText, /truth_record/);
+  assert.match(sentinelText, /skill\("cs-deep-verify"\)/);
+  assert.match(sentinelText, /todo_write/);
 
   // 1. `/truth status`, `/truth project`, and `/truth map` commands
   const statusReply = await mock.registeredCommands.get('truth').handler({ rawInput: 'status' });
   assert.equal(statusReply.kind, 'success');
   const statusObj = JSON.parse(statusReply.text);
-  assert.equal(statusObj.version, '0.9.0');
+  assert.equal(statusObj.version, '0.10.0');
   assert.equal(statusObj.tools.length, 9);
   assert.ok(statusObj.tools.includes('truth_record'));
   assert.equal(statusObj.readWorkerIdleMs, 60_000);

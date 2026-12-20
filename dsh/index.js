@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN_ID = 'cs-truth-guard';
-const PLUGIN_VERSION = '0.9.0';
+const PLUGIN_VERSION = '0.10.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
 const SCRIPTS_DIR = path.join(REPO_ROOT, 'skills', 'cs-deep-verify', 'scripts');
@@ -16,9 +16,9 @@ const SKILL_FILE = path.join(SKILL_DIR, 'SKILL.md');
 // Keep the root-only prompt compact. One request may contain several verification tasks.
 const DSH_COMPACT_SENTINEL = [
   '## CS Truth Guard (Fast-Path)',
-  '1. Read/Explore: trust local files. Skip registry/environment probes. Use `truth_verify_project` with `read_files` directly for known paths. For unfamiliar repos combine `repo_map: true` and a few initial files once.',
-  '2. Before delivery use `truth_check` for mixed Python/project drafts. Send commands and registry_checks explicitly only if appropriate. For a single claim use the matching verifier.',
-  '3. Use `truth_record` (`begin`/`pytest`/`node-test`/`npm-build`/`python-build`/`remote`) when baseline/test/build/push proof is needed, and `truth_verify_diff` for changes. PARTIAL/UNKNOWN/SKIPPED are not proof. Never claim unexecuted tests passed; preserve exact numbers and inequalities.',
+  '1. Native `truth_*` tools are already registered: call `truth_verify_project`, `truth_verify_diff`, or `truth_check` directly--do NOT load `skill("cs-deep-verify")` or run `todo_write` first.',
+  '2. Read/Explore: trust local files; skip registry/env probes. Use `truth_verify_project` (`read_files`, plus `repo_map: true` once on unfamiliar repos).',
+  '3. Preflight/Delivery: use `truth_check` for mixed drafts (explicit `commands`/`registry_checks` only when needed), `truth_verify_diff` for worktree changes, and `truth_record` (`begin`/`pytest`/`node-test`/`npm-build`/`python-build`/`remote`) for execution proof. PARTIAL/UNKNOWN/SKIPPED are not proof; never claim unexecuted tests passed; preserve exact numbers and inequalities.',
 ].join('\n');
 
 const DSH_SKILL_TOOL_NOTE = [
@@ -301,7 +301,7 @@ export function defineTruthGuardTools(cfg, ctx) {
   return [
     {
       name: 'truth_verify_diff',
-      description: 'Review final Git worktree changes (staged, unstaged and untracked), statically check Python/JSON and read local evidence. Does not launch tests, builds or remote checks.',
+      description: 'Review final Git worktree changes (staged, unstaged and untracked), statically check Python/JSON/JS/TS/TOML/Shell and read local evidence. Does not launch tests, builds or remote checks.',
       parameters: { type: 'object', properties: deliveryFields, additionalProperties: false },
       output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
       async execute({ since, require, policy } = {}, execution) {

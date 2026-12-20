@@ -1,7 +1,7 @@
 {
   "name": "cs-truth-guard",
-  "version": "0.9.0",
-  "description": "Check Python and project claims, Git worktree changes, and delivery statements against recorded test, build and remote observations. Includes a DeepSeek Harness plugin.",
+  "version": "0.10.0",
+  "description": "Check Python and project claims, polyglot Git worktree changes, and delivery statements against recorded test, build and remote observations. Includes a DeepSeek Harness plugin and zero-dependency MCP server.",
   "type": "module",
   "main": "./dsh/index.js",
   "exports": {
@@ -14,6 +14,7 @@
     "plugin.json",
     "hooks.json",
     "hooks/*.py",
+    "mcp/**/*.py",
     "assets/logo.svg",
     "rules/",
     "skills/**/*.md",
@@ -30,9 +31,9 @@
   "dsh": {
     "id": "cs-truth-guard",
     "name": "CS & Engineering Truth Guard",
-    "version": "0.9.0",
+    "version": "0.10.0",
     "repo": "Yokiil/cs-truth-guard",
-    "permissions": "只读 Git 工作树、交付记录及工程清单，本地 Python/AST/CLI 自省子进程与公开注册表 (GitHub/PyPI/npm/URL/arXiv) HTTPS 核验",
+    "permissions": "只读 Git 工作树、交付记录及工程清单，按需显式运行测试/构建/远端记录 (truth_record)，本地 Python/AST/CLI 自省子进程与公开注册表 (GitHub/PyPI/npm/URL/arXiv) HTTPS 核验",
     "bundle": {
       "patch": "./cordis.patch.yml"
     }

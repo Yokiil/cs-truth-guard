@@ -93,11 +93,11 @@ def read_plugin_metadata() -> tuple[str, str]:
         data = json.loads(PLUGIN_JSON_PATH.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             name = str(data.get("name") or "cs-truth-guard")
-            version = str(data.get("version") or "0.9.0")
+            version = str(data.get("version") or "0.10.0")
             return name, version
     except (OSError, json.JSONDecodeError):
         pass
-    return "cs-truth-guard", "0.9.0"
+    return "cs-truth-guard", "0.10.0"
 
 
 class JsonRpcError(Exception):
