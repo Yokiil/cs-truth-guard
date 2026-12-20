@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
+import { createProjectReader } from './project-reader.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const PLUGIN_ID = 'cs-truth-guard';
-const PLUGIN_VERSION = '0.8.0';
+const PLUGIN_VERSION = '0.9.0';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '..');
 const SCRIPTS_DIR = path.join(REPO_ROOT, 'skills', 'cs-deep-verify', 'scripts');
@@ -15,15 +16,15 @@ const SKILL_FILE = path.join(SKILL_DIR, 'SKILL.md');
 // Keep the root-only prompt compact. One request may contain several verification tasks.
 const DSH_COMPACT_SENTINEL = [
   '## CS Truth Guard (Fast-Path)',
-  '1. Read/Explore: trust local files. Skip registry/environment probes. Use `truth_verify_project` for a repo map or batch reads.',
+  '1. Read/Explore: trust local files. Skip registry/environment probes. Use `truth_verify_project` with `read_files` directly for known paths. For unfamiliar repos combine `repo_map: true` and a few initial files once.',
   '2. Before delivery use `truth_check` for mixed Python/project drafts. Send commands and registry_checks explicitly only if appropriate. For a single claim use the matching verifier.',
-  '3. Correct confirmed errors. PARTIAL/UNKNOWN/SKIPPED are not proof. Refute false premises; never claim unexecuted tests passed; preserve exact numbers and inequalities.',
+  '3. Use `truth_verify_diff` for changes. For test/build/push claims check evidence. PARTIAL/UNKNOWN/SKIPPED are not proof. Correct errors; never claim unexecuted tests passed; preserve exact numbers and inequalities.',
 ].join('\n');
 
 const DSH_SKILL_TOOL_NOTE = [
   '',
   '## DSH Native Tools',
-  'Use `truth_check` for combined preflight or a focused tool: `truth_verify_project`, `truth_verify_snippet`, `truth_verify_cli_flags`, `truth_inspect_python`, `truth_verify_registry`, `truth_env_snapshot`.',
+  'Use `truth_check` for combined preflight or a focused tool: `truth_verify_diff`, `truth_verify_project`, `truth_verify_snippet`, `truth_verify_cli_flags`, `truth_inspect_python`, `truth_verify_registry`, `truth_env_snapshot`.',
 ].join('\n');
 
 /** Normalize arbitrary values into strict plain JSON accepted by DSH's tool result validator. */
@@ -281,14 +282,36 @@ export function defineTruthGuardTools(cfg, ctx) {
   };
 
   const stringList = { type: 'array', items: { type: 'string', minLength: 1 } };
+  const deliveryFields = {
+    since: { type: 'string', description: 'Optional local truth_record.py begin token. Implies diff.' },
+    require: { type: 'array', items: { type: 'string', enum: ['tests', 'build', 'push'] } },
+    policy: { type: 'string', enum: ['fast', 'balanced', 'strict'], description: 'Defaults to balanced.' },
+  };
+  const runCheck = (args, execution) => {
+    const { wsDir, pyExe } = runtimeFor(execution);
+    return runPythonScript(pyExe, 'truth_check.py', ['--root', wsDir, '--json'], {
+      timeoutMs, signal: execution?.signal, cwd: wsDir, input: args,
+    });
+  };
   return [
+    {
+      name: 'truth_verify_diff',
+      description: 'Review final Git worktree changes (staged, unstaged and untracked), statically check Python/JSON and read local evidence. Does not launch tests, builds or remote checks.',
+      parameters: { type: 'object', properties: deliveryFields, additionalProperties: false },
+      output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
+      async execute({ since, require, policy } = {}, execution) {
+        return runCheck({ diff: true, since, require, policy }, execution);
+      },
+    },
     {
       name: 'truth_check',
       description: 'One preflight for Python code, Markdown, workspace paths/scripts/dependencies and optional probes. Static Python by default. Only explicit commands probe local help; only registry_checks query external services. Inspect checks, not just the overall verdict.',
       parameters: {
         type: 'object',
         properties: {
-          draft: { type: 'string', description: 'Markdown answer with Python fences and project claims.' },
+          ...deliveryFields,
+          diff: { type: 'boolean', description: 'Check the Git worktree at the active workspace root.' },
+          draft: { type: 'string', description: 'Markdown answer including Python, project and delivery claims.' },
           code: { type: 'string', description: 'Additional Python source.' },
           pure_static: { type: 'boolean', description: 'Defaults to true. False permits installed module imports.' },
           check_paths: stringList,
@@ -311,10 +334,7 @@ export function defineTruthGuardTools(cfg, ctx) {
       },
       output: { schema: { type: 'object', additionalProperties: true }, render: textRender },
       async execute(args = {}, execution) {
-        const { wsDir, pyExe } = runtimeFor(execution);
-        return runPythonScript(pyExe, 'truth_check.py', ['--root', wsDir, '--json'], {
-          timeoutMs, signal: execution?.signal, cwd: wsDir, input: args,
-        });
+        return runCheck(args, execution);
       },
     },
     {
@@ -336,7 +356,7 @@ export function defineTruthGuardTools(cfg, ctx) {
             type: 'array',
             maxItems: 8,
             items: { type: 'string' },
-            description: 'Read up to 8 text files with line numbers, up to 24,000 characters each and 40,000 total. Check `truncated` and `deferred_next_batch`.',
+            description: 'Read up to 8 text files with line numbers, up to 24,000 characters each and 40,000 total. Can be combined with repo_map. Check `truncated` and `deferred_next_batch`.',
           },
           summary_only: {
             type: 'boolean',
@@ -369,9 +389,9 @@ export function defineTruthGuardTools(cfg, ctx) {
         const { wsDir, pyExe } = runtimeFor(execution, args.project_root);
         const cliArgs = ['--root', wsDir];
         if (args.repo_map === true) cliArgs.push('--repo-map');
-        if (Array.isArray(args.read_files) && args.read_files.length > 0) {
-          cliArgs.push('--read-files', ...args.read_files.map((x) => String(x || '').trim()).filter(Boolean));
-        }
+        const paths = Array.isArray(args.read_files)
+          ? args.read_files.map((x) => String(x || '').trim()).filter(Boolean) : [];
+        if (paths.length) cliArgs.push('--read-files', ...paths);
         if (args.summary_only === true) cliArgs.push('--summary-only');
         if (Array.isArray(args.check_paths) && args.check_paths.length > 0) {
           cliArgs.push('--check-paths', ...args.check_paths.map((x) => String(x || '').trim()).filter(Boolean));
@@ -385,11 +405,15 @@ export function defineTruthGuardTools(cfg, ctx) {
         if (typeof args.markdown_path === 'string' && args.markdown_path.trim()) {
           cliArgs.push('--markdown', args.markdown_path.trim());
         }
-        return runPythonScript(pyExe, 'verify_project.py', cliArgs, {
-          timeoutMs,
-          signal: execution?.signal,
-          cwd: wsDir,
-        });
+        const options = { timeoutMs, signal: execution?.signal, cwd: wsDir };
+        const once = () => runPythonScript(pyExe, 'verify_project.py', cliArgs, options);
+        const hasChecks = args.check_paths?.length || args.check_scripts?.length
+          || args.check_deps?.length || args.markdown_path;
+        if (cfg.reader && !hasChecks && (paths.length || args.repo_map || args.summary_only)) {
+          const request = { repo_map: args.repo_map === true, summary_only: args.summary_only === true, read_files: paths };
+          return strictJsonValue(await cfg.reader.request(pyExe, wsDir, request, options, once));
+        }
+        return once();
       },
     },
     {
@@ -596,7 +620,9 @@ export function apply(ctx, config = {}) {
     (typeof config.pythonExe === 'string' && config.pythonExe.trim())
       || process.env.CS_TRUTH_GUARD_PYTHON?.trim(),
   );
+  const idleMs = Number(config.readWorkerIdleMs ?? 60_000);
   const cfg = {
+    reader: idleMs > 0 ? createProjectReader(path.join(SCRIPTS_DIR, 'verify_project.py'), idleMs) : null,
     pythonExe: resolvePythonExecutable(config.pythonExe),
     hasExplicitPython,
     timeoutMs: Number(config.timeoutMs ?? 25_000),
@@ -609,7 +635,7 @@ export function apply(ctx, config = {}) {
   const fibers = [];
   const agentPromptDisposers = new Map();
 
-  // 1. Register all 7 deterministic verification tools
+  // 1. Register all 8 deterministic verification tools
   ctx.effect(() => {
     const registered = [];
     try {
@@ -647,7 +673,7 @@ export function apply(ctx, config = {}) {
       const command = {
         name: 'truth',
         description: 'CS & Engineering Truth Guard: 查看插件状态、当前工程技术栈清单、项目文件/符号骨架图、本机 Python 快照，或快速核验 CLI 参数 / GitHub / PyPI。',
-        input: { hint: 'status | check <draft> | project [dir] | map [dir] | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>' },
+        input: { hint: 'status | check <draft> | diff [since] | project [dir] | map [dir] | read <paths> | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>' },
         async handler(invocation) {
           try {
             const raw = String(invocation?.rawInput || '').trim();
@@ -661,10 +687,15 @@ export function apply(ctx, config = {}) {
                 version: PLUGIN_VERSION,
                 pythonExe: cfg.pythonExe,
                 injectSentinel: cfg.injectSentinel,
+                readWorkerIdleMs: cfg.reader ? idleMs : 0,
                 tools: [...toolCatalog.keys()],
                 skill: 'cs-deep-verify',
               };
               return { kind: 'success', text: JSON.stringify(payload, null, 2) };
+            }
+            if (action === 'diff') {
+              const res = await toolCatalog.get('truth_verify_diff').execute({ since: rest || undefined }, invocation);
+              return { kind: 'success', text: JSON.stringify(res, null, 2) };
             }
             if (action === 'check') {
               if (!rest) throw new Error('用法：/truth check <draft>');
@@ -676,6 +707,13 @@ export function apply(ctx, config = {}) {
                 { project_root: rest || undefined, summary_only: true },
                 invocation,
               );
+              return { kind: 'success', text: JSON.stringify(res, null, 2) };
+            }
+            if (action === 'read') {
+              const files = [...rest.matchAll(/"([^"]*)"|'([^']*)'|([^\s'"]+)/g)]
+                .map((m) => m[1] ?? m[2] ?? m[3]).filter(Boolean);
+              if (!files.length || files.length > 8) throw new Error('用法：/truth read <1–8 个相对路径，含空格的路径请加引号>');
+              const res = await toolCatalog.get('truth_verify_project').execute({ read_files: files }, invocation);
               return { kind: 'success', text: JSON.stringify(res, null, 2) };
             }
             if (action === 'map') {
@@ -702,7 +740,7 @@ export function apply(ctx, config = {}) {
               const res = await toolCatalog.get('truth_verify_cli_flags').execute({ command: rest }, invocation);
               return { kind: 'success', text: JSON.stringify(res, null, 2) };
             }
-            throw new Error('用法：/truth status | check <draft> | project [dir] | map [dir] | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>');
+            throw new Error('用法：/truth status | check <draft> | diff [since] | project [dir] | map [dir] | read <paths> | env | flags <cmd> | github <owner/repo> | pypi <pkg> | arxiv <query>');
           } catch (err) {
             return { kind: 'error', text: String(err?.message ?? err) };
           }
@@ -789,6 +827,7 @@ export function apply(ctx, config = {}) {
   }
 
   ctx.effect(() => () => {
+    cfg.reader?.dispose();
     for (const remove of disposers.splice(0).reverse()) {
       if (typeof remove === 'function') remove();
     }

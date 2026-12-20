@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Workspace & project manifest, panoramic repo-map, script, dependency & path verifier (v0.8.0).
+"""Workspace & project manifest, panoramic repo-map, script, dependency & path verifier (v0.9.0).
 
 Grounds coding agents in the ACTUAL current repository so generated commands, imports,
 and file references match the project's declared tech stack rather than generic defaults:
@@ -23,15 +23,10 @@ Usage:
 
 from __future__ import annotations
 
-import argparse
-import ast
-import difflib
 import importlib.util
 import json
 from pathlib import Path
 import re
-import shutil
-import subprocess
 import sys
 from typing import Any
 
@@ -41,11 +36,6 @@ _contract_spec = importlib.util.spec_from_file_location("truth_contract", Path(_
 assert _contract_spec is not None and _contract_spec.loader is not None
 contract = importlib.util.module_from_spec(_contract_spec)
 _contract_spec.loader.exec_module(contract)
-
-try:
-    import tomllib  # Python 3.11+
-except ImportError:  # pragma: no cover - Python 3.10 fallback
-    tomllib = None  # type: ignore[assignment]
 
 IGNORED_WALK_DIRS = frozenset(
     {
@@ -190,12 +180,14 @@ def _fallback_parse_toml_sections(text: str) -> dict[str, Any]:
 
 def _load_toml_file(path: Path) -> dict[str, Any]:
     raw = path.read_text(encoding="utf-8", errors="ignore")
-    if tomllib is not None:
-        try:
-            return tomllib.loads(raw)
-        except Exception:
-            return {}
-    return _fallback_parse_toml_sections(raw)
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        return _fallback_parse_toml_sections(raw)
+    try:
+        return tomllib.loads(raw)
+    except tomllib.TOMLDecodeError:
+        return {}
 
 
 def _detect_node_package_manager(root: Path, pkg_json: dict[str, Any]) -> str:
@@ -245,7 +237,8 @@ def _is_sensitive_or_ignored_rel_path(rel_posix: str) -> bool:
 
 
 def _collect_workspace_files(root: Path, max_files: int = 4000, *, files_only: bool = False) -> list[str]:
-    if (root / ".git").exists() and shutil.which("git"):
+    if (root / ".git").exists():
+        import subprocess
         try:
             proc = subprocess.run(
                 ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
@@ -337,7 +330,7 @@ def _trim_summary(raw: str, max_len: int = 96) -> str:
     return clean[: max_len - 3].rstrip() + "..."
 
 
-def _summarize_repo_file(full_path: Path, rel_posix: str, max_symbols: int = 12) -> dict[str, Any]:
+def _summarize_repo_file(full_path: Path, rel_posix: str, max_symbols: int = 12, *, cache=None) -> dict[str, Any]:
     try:
         st = full_path.stat()
     except OSError:
@@ -352,6 +345,21 @@ def _summarize_repo_file(full_path: Path, rel_posix: str, max_symbols: int = 12)
     except OSError:
         return {"path": rel_posix, "lines": 0}
 
+    # Hash the bytes actually parsed, even when size and mtime haven't changed.
+    # The cache holds summaries only, never file bodies or ASTs.
+    if cache is not None:
+        from hashlib import sha256
+        key = (st.st_size, max_symbols, sha256(raw).digest())
+        cached = cache.get(rel_posix)
+        if cached and cached[0] == key:
+            return cached[1]
+    summary = _summarize_bytes(full_path, rel_posix, max_symbols, raw, st.st_size)
+    if cache is not None:
+        cache[rel_posix] = (key, summary)
+    return summary
+
+
+def _summarize_bytes(full_path: Path, rel_posix: str, max_symbols: int, raw: bytes, size: int) -> dict[str, Any]:
     if b"\x00" in raw[:4096]:
         return {"path": rel_posix, "binary": True}
 
@@ -364,6 +372,7 @@ def _summarize_repo_file(full_path: Path, rel_posix: str, max_symbols: int = 12)
     symbols: list[str] = []
 
     if suffix in (".py", ".pyi"):
+        import ast
         try:
             tree = ast.parse(text)
             doc = ast.get_docstring(tree) or ""
@@ -436,7 +445,7 @@ def _summarize_repo_file(full_path: Path, rel_posix: str, max_symbols: int = 12)
                     if heading:
                         summary = _trim_summary(heading)
                         break
-    elif suffix == ".json" and st.st_size <= 32_768 and full_path.name not in LOCKFILE_NAMES:
+    elif suffix == ".json" and size <= 32_768 and full_path.name not in LOCKFILE_NAMES:
         try:
             obj = json.loads(text)
             if isinstance(obj, dict):
@@ -453,7 +462,7 @@ def _summarize_repo_file(full_path: Path, rel_posix: str, max_symbols: int = 12)
     return entry
 
 
-def build_repo_map(root: Path, max_files: int = 80, *, files: list[str] | None = None) -> dict[str, Any]:
+def build_repo_map(root: Path, max_files: int = 80, *, files: list[str] | None = None, cache=None) -> dict[str, Any]:
     """Generate a ranked skeleton of repo files, line counts, and top-level symbols."""
     root = root.resolve()
     all_files = files if files is not None else _collect_workspace_files(root, files_only=True)
@@ -463,7 +472,10 @@ def build_repo_map(root: Path, max_files: int = 80, *, files: list[str] | None =
         selected_set,
         key=lambda rel: (0 if _repo_map_priority(rel)[0] == 0 else 1, rel.lower()),
     )
-    mapped_files = [_summarize_repo_file(root / rel, rel) for rel in ordered_selected]
+    if cache is not None:
+        for obsolete in cache.keys() - selected_set:
+            del cache[obsolete]
+    mapped_files = [_summarize_repo_file(root / rel, rel, cache=cache) for rel in ordered_selected]
     small_repo_note = (
         f"Small/medium repo ({len(all_files)} files): skip subagents/todo loops unless explicitly requested. "
         if len(all_files) <= 60
@@ -579,7 +591,9 @@ def inspect_project_manifest(root: Path, *, files: list[str] | None = None) -> d
     if pkg_json_path.is_file():
         try:
             pj = json.loads(pkg_json_path.read_text(encoding="utf-8", errors="ignore"))
-            if isinstance(pj, dict):
+            if isinstance(pj, dict) and all(isinstance(pj.get(k, {}), dict) for k in (
+                "dependencies", "devDependencies", "peerDependencies", "scripts"
+            )):
                 ecosystems.append("node")
                 deps = {str(k): str(v) for k, v in (pj.get("dependencies") or {}).items()}
                 dev_deps = {str(k): str(v) for k, v in (pj.get("devDependencies") or {}).items()}
@@ -757,6 +771,8 @@ def verify_project_claims(
     max_map_files: int = 80,
 ) -> dict[str, Any]:
     """ Deterministically verify project paths, scripts, dependencies, or a Markdown draft against `root`."""
+    import difflib
+
     root = root.resolve()
     indexed = _collect_workspace_files(root, files_only=True) if include_repo_map else None
     manifest = inspect_project_manifest(root, files=indexed)
@@ -947,7 +963,45 @@ def verify_project_claims(
     return report_out
 
 
+def read_project(root: Path, *, repo_map: bool = False, summary_only: bool = False,
+                 read_files: list[str] | None = None, max_map_files: int = 80, cache=None) -> dict[str, Any]:
+    """One read-only request, shared by the CLI and the DSH session worker."""
+    if read_files and not (repo_map or summary_only):
+        return {"tool": "verify_project", "project_root": str(root),
+                "batch_read": batch_read_workspace_files(root, read_files)}
+    indexed = _collect_workspace_files(root, files_only=True) if repo_map else None
+    result = inspect_project_manifest(root, files=indexed)
+    if repo_map:
+        result["repo_map"] = build_repo_map(root, max_files=max_map_files, files=indexed, cache=cache)
+    if read_files:
+        result["batch_read"] = batch_read_workspace_files(root, read_files)
+    return result
+
+
+def serve_reads(root: Path) -> None:
+    """Private JSON-lines transport bound to the single root supplied at startup."""
+    cache = {}
+    for line in sys.stdin:
+        try:
+            if not root.is_dir():
+                raise FileNotFoundError(root)
+            req = json.loads(line)
+            paths = req.get("read_files", [])
+            if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
+                raise ValueError("Expected a list of paths")
+            response = {"result": read_project(
+                root, repo_map=req.get("repo_map") is True, read_files=paths,
+                summary_only=req.get("summary_only") is True, cache=cache,
+            )}
+        except (ValueError, TypeError, AttributeError, OSError, RecursionError) as exc:
+            response = {"error": type(exc).__name__}
+        print(json.dumps(response, ensure_ascii=False, separators=(",", ":")), flush=True)
+        del response
+
+
 def main(argv: list[str] | None = None) -> int:
+    import argparse
+
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -972,21 +1026,9 @@ def main(argv: list[str] | None = None) -> int:
 
     has_checks = bool(args.check_paths or args.check_scripts or args.check_deps or args.markdown)
     if (args.summary_only or args.repo_map or args.read_files) and not has_checks:
-        if args.read_files and not (args.summary_only or args.repo_map):
-            only_read: dict[str, Any] = {
-                "tool": "verify_project",
-                "project_root": str(root),
-                "batch_read": batch_read_workspace_files(root, args.read_files),
-            }
-            print(json.dumps(only_read, ensure_ascii=False, indent=2))
-            return 0
-        indexed = _collect_workspace_files(root, files_only=True) if args.repo_map else None
-        summary_payload = inspect_project_manifest(root, files=indexed)
-        if args.repo_map:
-            summary_payload["repo_map"] = build_repo_map(root, max_files=args.max_map_files, files=indexed)
-        if args.read_files:
-            summary_payload["batch_read"] = batch_read_workspace_files(root, args.read_files)
-        print(json.dumps(summary_payload, ensure_ascii=False, indent=2))
+        result = read_project(root, repo_map=args.repo_map, summary_only=args.summary_only,
+                              read_files=args.read_files, max_map_files=args.max_map_files)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 
     draft_text: str | None = None
@@ -1013,4 +1055,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    if len(sys.argv) == 3 and sys.argv[1] == "--read-worker":
+        serve_reads(Path(sys.argv[2]).resolve())
+    else:
+        raise SystemExit(main())

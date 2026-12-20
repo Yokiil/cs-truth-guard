@@ -2,9 +2,80 @@
 
 [![CI](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml/badge.svg)](https://github.com/Yokiil/cs-truth-guard/actions/workflows/ci.yml)
 
-**v0.8.0 · 让 AI 在交付前，依据当前仓库和 Python 环境检查它给出的代码、命令与路径。**
+**v0.9.0 · 检查 AI 改了什么，以及它说“测试通过、构建成功、已推送”时有什么依据。**
 
-`truth_check` 可在一次请求中检查 Markdown 草稿、Python 调用、项目脚本、依赖和路径。找不到证据时，它会说明哪些内容尚未核实。它不运行候选代码，不验证业务逻辑，也不能证明 Agent 已经跑过测试。
+`truth_check` 核对草稿、Python 调用、工程脚本、依赖与路径。现在还可以检查 Git 工作区，并将交付声明与本地执行记录对照。静态检查通过不意味着程序运行成功。没有执行记录时，工具会说明缺少哪些依据。
+
+## 快速阅读仓库
+
+**已经知道文件名时，直接批量读。** 在 DSH 里输入 `/truth read package.json hooks.json rules/AGENTS.md`，含空格的路径加双引号。只需要项目地图时用 `/truth map`。首次了解项目时，Agent 可以在一次 `truth_verify_project` 调用中同时获取地图和文件。
+
+```json
+{"repo_map": true, "read_files": ["README.md", "package.json"]}
+```
+
+DSH 默认按需启动一个只读 Python 进程，连续调用可复用。空闲 60 秒、切换工作区或解释器、卸载插件时退出。地图每次重新列出文件，按读取内容的哈希复用未变化的文件摘要。批量读取每次打开当前文件。`/truth status` 的 `readWorkerIdleMs` 默认值为 `60000`，在插件配置中设为 `0` 可关闭复用。带核验参数的请求仍独立执行。
+
+**AGY 或普通终端**可在目标仓库根目录运行下面的命令。若脚本不在当前项目中，把脚本路径换成本机安装路径。命令行每次启动独立进程，合并首轮读取可节省一次调用。
+
+```powershell
+$reader = 'skills/cs-deep-verify/scripts/verify_project.py'
+python -I -S -X utf8 $reader --root . --repo-map --read-files README.md package.json
+python -I -S -X utf8 $reader --root . --read-files hooks.json rules/AGENTS.md plugin.json
+```
+
+在源码仓库运行 `node evals/bench_reads.mjs` 可对比当前版本关闭和启用复用时的延迟。脚本对批量读、地图和组合调用分别记录第一次耗时与随后 9 次的中位数，并逐次比对输出。测试期间请保持文件不变。计时范围是本地插件接口与 Python 子进程，不含模型生成或宿主界面。
+
+## v0.9：检查实际交付
+
+在目标 Git 仓库**根目录**运行。以下示例以本仓库为例；检查其他项目时，请把脚本路径改为插件的绝对路径。
+
+```powershell
+$tools = 'skills/cs-deep-verify/scripts'
+# 只读检查当前工作树；不会运行测试、构建或连接远端
+python "$tools/truth_check.py" --diff
+python "$tools/truth_check.py" --draft '全部测试通过，构建成功。'
+```
+
+### 可选：从任务开始记录，到交付时核对
+
+```powershell
+# 1. 修改前记录基线，用来区分已有改动
+$start = python "$tools/truth_record.py" begin | ConvertFrom-Json
+# 2. 完成修改后，在可信且已获准执行测试的项目中运行
+python "$tools/truth_record.py" pytest -q
+# 3. 对比基线，要求测试证据；可附加 --markdown draft.md
+python "$tools/truth_check.py" --since $start.since --require tests --policy strict
+```
+
+例如，实际结果是 **47 passed, 1 skipped**。声明「47 项通过，1 项跳过」与记录一致；「全部 48 项测试通过」得到 `FAIL / test_count_mismatch`。测试之后再改动受跟踪内容，旧证据为 `UNKNOWN / workspace_changed`，不是测试失败，也不再是当前版本通过的证明。
+
+| 本地记录命令（接在 `truth_record.py` 后） | 实际动作和范围 |
+| --- | --- |
+| `begin` | 记录当前 HEAD 及已有变更的摘要，返回 `since`；新基线取代旧基线。 |
+| `pytest -q`、`node-test` | 分别执行当前 Python 的 `-m pytest`、`node --test`。可指定仓库内测试路径；选定范围不能证明全量通过。 |
+| `npm-build`、`python-build` | 运行项目的 npm 构建脚本或 `python -m build`，仅以退出状态证明该次构建是否成功。 |
+| `remote` | **显式联网**，只读查询 `origin` 同名分支的提交。比较的是观测时的远端 HEAD，不证明谁执行了推送，也不覆盖尚未提交的变更。 |
+
+**只有记录器会主动启动上述任务**，在可信项目中按授权使用。测试和构建会执行项目代码。记录器不接受任意命令字符串，日志转发到标准错误，标准输出是 JSON。`truth_check`、DSH 和 Stop Hook 不从草稿自动启动测试、构建、远端查询或推送。
+
+### 检查范围与证据边界
+
+- `--diff` / `verify_diff.py` / DSH `truth_verify_diff`：对比当前 HEAD 与磁盘最终内容，包括已暂存、未暂存和 Git 未忽略的新文件。没有初始提交时同样支持。按文件列出状态和行范围；Python 全文件解析，按变更位置筛选调用和导入问题；JSON 验证语法，`package.json` 比较依赖和脚本名，不输出脚本内容。删除、未支持的文件类型不作正确性保证。索引与磁盘不同的部分暂存文件会标注 `index_diverges`，不会声称单独验证过暂存区。
+- `--since <id>` 隐含 `--diff`，过滤与基线相同的文件，可核对「修改了 N 个文件」。已有改动的文件被再次编辑时，仍相对 HEAD 分析并标出范围，不将每条诊断归因给本轮。文件数是基线后的净变化，不是操作次数或作者证明。
+- `--require tests`、`--require build`、`--require push` 可重复，适合需要确定核验范围的场景。草稿仅识别部分中英文肯定句，不能代替显式要求。命名测试套件时分别读取 pytest / Node 最新记录，混合套件不要笼统宣称全部通过。
+- 记录按工作树保存于 Git 元数据目录 `cs-truth-guard/`，不提交源码、完整命令或日志。绑定工作区、HEAD、分支、索引和变更内容摘要；运行期间发生变更、记录超过 24 小时、基线不符或记录损坏时不能作为当前证据。每种检查保留最近一次，基线保留变更文件名与摘要。普通终端历史不会自动导入。它依赖可信的本地工作区和运行器，不能抵御本机记录篡改。
+- 工作区检查支持 Git 仓库根目录及其子目录（自动定位所属工作树）；忽略规则、缓存目录、已知敏感路径及 Git 忽略文件不在内容覆盖内。默认最多 200 个变更、每文件 512 KiB、总计 12 MiB。预算不足或不可读取时返回不确定结果。不会核验运行环境中所有外部状态。
+
+### 策略与处置
+
+| `--policy` | 行为 |
+| --- | --- |
+| `fast` | 不因草稿中的完成声明自动读取记录；显式要求仍检查。 |
+| `balanced`（默认） | 确认矛盾时 `revise`，证据不足或仅为警告时 `review`。 |
+| `strict` | 部分核验、缺少证据或警告也要求 `revise`；显式 diff 涉及 Python、JS、TS、MJS 或 package.json 时要求测试证据。 |
+
+`decision` 是处置建议（`allow` / `review` / `revise`），不改变 `verdict` 或退出码。`SKIPPED` 不算通过。DSH `truth_check` 和 `--json` 可传 `diff`、`since`、`require` 数组和 `policy`。可选 Stop Hook 仅对最终回复中的声明做比对，不自动扫描整个 diff；`CS_TRUTH_GUARD_POLICY=strict` 可让未核验的完成声明也要求修正。`--strict-turn` 仍只影响引文核对。
 
 ## 从一次检查开始
 
@@ -36,7 +107,7 @@ python skills/cs-deep-verify/scripts/truth_check.py --root . --code "import json
 }
 ```
 
-### v0.8 结果与迁移
+### 核验结果与退出码
 
 | `verdict` | `valid` | 核验退出码 | 含义 |
 | --- | --- | ---: | --- |
@@ -55,7 +126,7 @@ python skills/cs-deep-verify/scripts/truth_check.py --root . --code "import json
 | 入口 | 工具与行为 | 自动 Stop | 验证范围 |
 | --- | --- | --- | --- |
 | Python CLI | `truth_check.py` 及各独立脚本 | 无 | 本地回归及离线样本 |
-| DeepSeek Harness | 7 个原生工具、Skill、根会话规则、`/truth check <草稿>` | 当前插件未注册 Stop | Mock Cordis + 真实 Python 子进程，未实测桌面宿主 |
+| DeepSeek Harness | 8 个原生工具、Skill、根会话规则、`/truth read <路径...>`、`/truth check <草稿>`、`/truth diff [since]` | 当前插件未注册 Stop 或执行记录器 | Mock Cordis + 真实 Python 子进程，未实测桌面宿主 |
 | Antigravity | 插件清单、规则、Skill 与可选 Hook | 默认关闭；需要宿主提供兼容 transcript 和工作区 | Windows 安装器与模拟 Hook 输入，未实测宿主 |
 | 其他 Skill 宿主（如 Claude Code、Cursor） | 通过 `SKILL.md` 引导调用本地脚本，取决于宿主支持 | 不随 Skill 自动安装 | 未做逐宿主集成验证 |
 
@@ -80,14 +151,14 @@ python skills/cs-deep-verify/scripts/truth_check.py --root . --code "import json
 4. **交付前工程 `Stop` 门禁（`hooks/stop_guard.py`，可选开启）**：
    开启 `hooks.json` 后，在回答输出前自动执行纯静态兜底核验：
    - 拦截回答中 `python` 代码块的 `SyntaxError`、可确认的标准库符号和参数错误（自动跳过显式标注为“错误示例/反例”的代码块，且不误拦本机未装的远程第三方包）；
-   - 当宿主传入工作区 `cwd` 时，按上下文识别并拦截 `package.json` 中不存在的 `npm/pnpm/yarn run <script>` 命令与不存在的工程内文件路径；不自动运行 CLI、查询注册表或验证测试完成声明；
+   - 当宿主传入工作区 `cwd` 时，按上下文识别并拦截 `package.json` 中不存在的 `npm/pnpm/yarn run <script>` 命令与不存在的工程内文件路径；只读对照已有交付记录，不自动运行项目命令或查询注册表；
    - 若回答显式引用了 `arXiv` 编号，实施**双重来源认证**（要求 `tool == "verify_registry"` + `registry == "arxiv"` + `status == "found"` 且校验 `transcript` 调用源防止 `read_file` / `echo` 污染账本）。
 5. **安装脚本防误删保护**：
    `install-local.ps1`、`install-dsh.ps1` 与 `install-local.sh` 仅移除软链接/目录联接指针；若目标为非链接实目录，默认一律拒绝覆盖或删除（除非显式传入 `-Force` / `--force`）。
 
 ---
 
-## Architecture (`v0.8.0` 低延迟工程核验闭环)
+## Architecture (`v0.9.0` 低延迟工程核验闭环)
 
 ```mermaid
 flowchart TD
@@ -101,6 +172,8 @@ flowchart TD
     L2 --> P1["2. 代码与 CLI 预检 (verify_snippet.py 语法+导入+kwargs 签名 / verify_cli_flags.py / py_inspect.py)"]
     L2 --> P2["3. 外部选型与外链核验 (verify_registry.py: GitHub 归档停更 / PyPI & npm 信任信号 / URL 防死链)"]
 
+    L2 --> P3["4. Git 工作区变更与执行记录对照"]
+    P3 --> Gate
     P0 --> Gate["按检查结果修正错误或说明未知项"]
     P1 --> Gate
     P2 --> Gate
@@ -116,16 +189,20 @@ flowchart TD
 ```text
 cs-truth-guard/
 ├── .github/workflows/ci.yml                 # Windows / Ubuntu / macOS 多版本 Python + Node DSH 持续集成
-├── package.json                             # DeepSeek Harness (DSH) 原生 Cordis 插件清单 (v0.8.0)
+├── package.json                             # DeepSeek Harness (DSH) 原生 Cordis 插件清单 (v0.9.0)
 ├── cordis.patch.yml                         # DSH Profile Bundle 注入声明
-├── dsh/index.js                             # DSH 原生插件入口 (注册 7 个原生工具、Skill、仅根代理哨兵与 /truth 命令)
-├── plugin.json                              # Google Antigravity 原生插件清单 (v0.8.0)
+├── dsh/index.js                             # DSH 原生插件入口 (注册 8 个原生工具、Skill、仅根代理哨兵与 /truth 命令)
+├── dsh/project-reader.js                    # DSH 会话内按需复用只读 Python 进程
+├── plugin.json                              # Google Antigravity 原生插件清单 (v0.9.0)
 ├── hooks.json                               # 可选 Stop 工程交付门禁配置 (默认 enabled: false)
 ├── rules/AGENTS.md                          # [Layer 1] 常驻工程分级哨兵与危险词自停规则
 ├── skills/cs-deep-verify/
 │   ├── SKILL.md                             # [Layer 2] 工程核验级联协议与实战反借口矩阵
 │   ├── scripts/
 │   │   ├── truth_check.py                   # 一次请求组合检查，支持 Markdown 和 JSON 标准输入
+│   │   ├── verify_diff.py                  # Git 变更与内容指纹
+│   │   ├── truth_record.py                 # 显式运行器及本地记录
+│   │   ├── delivery_claims.py              # 交付声明、证据与策略
 │   │   ├── truth_contract.py                # 共享判定和退出码协议
 │   │   ├── verify_project.py                # 跨语言工程清单 (Node/Python/Go/Rust)、脚本命令、依赖与路径真实性核验器
 │   │   ├── verify_snippet.py                # Python 代码块语法、导入、属性与函数调用参数 (kwargs) 预检器 (支持 --pure-static)
@@ -142,7 +219,8 @@ cs-truth-guard/
 │   └── install-local.sh                     # macOS / Linux 安全挂载 / 卸载 / 钩子开关脚本
 ├── evals/                                   # 离线判分校准与 200 组多模型消融基准 (详见 evals/results/ABLATION_REPORT.md)
 └── tests/
-    ├── test_dsh_plugin.mjs                  # DSH Cordis 插件生命周期与 7 个原生工具的模拟宿主测试
+    ├── test_delivery.py                     # 变更范围、真实执行、旧证据与策略
+    ├── test_dsh_plugin.mjs                  # DSH Cordis 插件生命周期与 8 个原生工具的模拟宿主测试
     ├── test_practical_tools_v05.py          # 项目清单/脚本/路径核验、函数 kwargs 预检、CLI 参数与 GitHub/SSRF 测试
     ├── test_py_inspect.py                   # 多环境定位、CWD 隔离与 AST 零执行单元测试
     ├── test_verify_registry_and_hooks.py    # Stop 门禁坏代码/假脚本拦截、来源伪造拦截与注册表测试
@@ -155,7 +233,7 @@ cs-truth-guard/
 
 ### 1. DeepSeek Harness (`DSH` Desktop / Web / Headless)
 
-原生支持 DSH **Cordis 插件协议**，挂载后向 DSH 注册 7 个工具（`truth_check`、`truth_verify_project`、`truth_verify_snippet`、`truth_verify_cli_flags`、`truth_inspect_python`、`truth_env_snapshot`、`truth_verify_registry`）、内置 `cs-deep-verify` 技能、常驻工程哨兵及 `/truth` 斜杠命令：
+原生支持 DSH **Cordis 插件协议**，挂载后向 DSH 注册 8 个工具（`truth_check`、`truth_verify_diff`、`truth_verify_project`、`truth_verify_snippet`、`truth_verify_cli_flags`、`truth_inspect_python`、`truth_env_snapshot`、`truth_verify_registry`）、内置 `cs-deep-verify` 技能、常驻工程哨兵及 `/truth` 斜杠命令：
 
 ```powershell
 # 挂载到 ~/.dsh/plugins 与各 DSH Profile，重启 DSH Desktop 即可使用 (/truth status | /truth project | /truth check <草稿>)
@@ -211,7 +289,7 @@ node --test tests/test_dsh_plugin.mjs
 
 ## v0.8 工程回归（离线）
 
-运行 `python evals/run_engineering_eval.py`。目前 [固定用例](./evals/engineering_cases.json) 有 68 条，覆盖 Python、项目清单、草稿、命令行与混合请求，其中 36 条是良性对照。`false_positive_rate` 只统计良性对照中误判为 `FAIL` 的比例，另行核对每条预期判定和指定诊断，避免用全部返回 `UNKNOWN` 来降低误报。CI 要求至少 50 条、全部符合预期、良性误报率低于 5%。脚本使用临时工程和模拟的 CLI 帮助，不调用模型或联网，不能代表真实任务完成率。
+运行 `python evals/run_engineering_eval.py`。目前 [固定用例](./evals/engineering_cases.json) 有 71 条，覆盖 Python、项目清单、草稿、命令行与混合请求，其中 38 条是良性对照。`false_positive_rate` 只统计良性对照中误判为 `FAIL` 的比例，另行核对每条预期判定和指定诊断，避免用全部返回 `UNKNOWN` 来降低误报。CI 要求至少 50 条、全部符合预期、良性误报率低于 5%。脚本使用临时工程和模拟的 CLI 帮助，不调用模型或联网，不能代表真实任务完成率。
 
 ## 历史消融实验（v0.5.0 配置）
 

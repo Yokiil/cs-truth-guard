@@ -1,4 +1,4 @@
-"""Cross-platform unit tests for cs-truth-guard (v0.8.0) practical engineering tools:
+"""Cross-platform unit tests for cs-truth-guard (v0.9.0) practical engineering tools:
 - verify_snippet.py (syntax, imports, 1-hop attributes, zero execution, markdown blocks)
 - verify_registry.py (github archived/stale/404, openalex, url SSRF blocks)
 - env_snapshot.py (compact snapshot collection & markdown rendering)
@@ -12,6 +12,7 @@ import io
 import email.message
 import importlib.util
 import json
+import os
 from pathlib import Path
 import shutil
 import ssl
@@ -156,6 +157,20 @@ class VerifySnippetTests(unittest.TestCase):
                 self.assertEqual(result["issues"][0]["kind"], kind)
         self.assertTrue(verify_snippet.verify_python_code("import math; math.log(8, 2)")["valid"])
 
+    def test_builtin_literal_and_container_methods_pass_and_catch_js_hallucinations(self) -> None:
+        ok = verify_snippet.verify_python_code(
+            "import json\ns = ' hello '.strip()\nitems = []\nitems.append(json.dumps({'s': s}))\n",
+            pure_static=True,
+        )
+        self.assertEqual(ok["verdict"], "PASS")
+        self.assertTrue(ok["valid"])
+        bad_attr = verify_snippet.verify_python_code("items = []\nitems.push(1)\n", pure_static=True)
+        self.assertEqual(bad_attr["verdict"], "FAIL")
+        self.assertEqual(bad_attr["issues"][0]["symbol"], "builtins.list.push")
+        bad_kw = verify_snippet.verify_python_code("' hello '.strip(chars=' ')\n", pure_static=True)
+        self.assertEqual(bad_kw["verdict"], "FAIL")
+        self.assertEqual(bad_kw["issues"][0]["kind"], "invalid_call_keyword_argument")
+
     def test_static_signature_binding_and_os_path(self) -> None:
         with patch.object(verify_snippet, "_resolve_live_object_isolated", side_effect=AssertionError):
             bad = verify_snippet.verify_python_code("import json; json.dumps()", pure_static=True)
@@ -215,6 +230,37 @@ class VerifyProjectWorkspaceTests(unittest.TestCase):
                     result = json.loads(buf.getvalue())
                     self.assertEqual(result["repo_map"]["shown_files"], 1)
                     self.assertIn("python", result.get("manifest", result)["ecosystems"])
+
+    def test_repeated_maps_refresh_by_content_and_recheck_membership(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "sample.py"
+            source.write_text("def before(): pass", encoding="utf-8")
+            original = source.stat()
+            cache = {}
+            with patch.object(verify_project, "_summarize_bytes", wraps=verify_project._summarize_bytes) as parse:
+                initial = verify_project.read_project(root, repo_map=True, cache=cache)
+                again = verify_project.read_project(root, repo_map=True, cache=cache)
+                self.assertEqual(initial, again)
+                self.assertEqual(parse.call_count, 1)
+                source.write_text("def edited(): pass", encoding="utf-8")
+                os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+                edited = verify_project.read_project(root, repo_map=True, read_files=["sample.py"], cache=cache)
+                self.assertEqual(parse.call_count, 2)
+                self.assertEqual(edited["repo_map"]["files"][0]["symbols"], ["edited"])
+                self.assertIn("def edited()", edited["batch_read"]["files"][0]["content"])
+                source.rename(root / "renamed.py")
+                (root / "new.py").write_text("pass", encoding="utf-8")
+                changed = verify_project.read_project(root, repo_map=True, cache=cache)
+                self.assertEqual(set(cache), {"new.py", "renamed.py"})
+                self.assertEqual(changed["repo_map"]["total_files"], 2)
+
+    def test_read_files_alone_never_enumerates_the_project(self) -> None:
+        with patch.object(verify_project, "_collect_workspace_files", side_effect=AssertionError), patch.object(
+            verify_project, "inspect_project_manifest", side_effect=AssertionError
+        ):
+            result = verify_project.read_project(REPO_ROOT, read_files=["package.json", "hooks.json"])
+            self.assertEqual(result["batch_read"]["files_returned"], 2)
 
     def test_batch_limit_defers_ninth_file(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

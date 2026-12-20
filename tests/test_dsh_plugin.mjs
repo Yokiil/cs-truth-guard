@@ -5,6 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import * as plugin from '../dsh/index.js';
+import { createProjectReader } from '../dsh/project-reader.js';
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -104,7 +105,7 @@ function createMockCordisContext() {
   };
 }
 
-test('DSH Cordis plugin v0.8.0 registers 7 engineering tools, skill, /truth command, root-only sentinel, and disposes cleanly', async () => {
+test('DSH Cordis plugin v0.9.0 registers 8 engineering tools, skill, /truth command, root-only sentinel, and disposes cleanly', async () => {
   const mock = createMockCordisContext();
   assert.equal(plugin.name, 'cs-truth-guard');
   plugin.apply(mock.ctx, {});
@@ -116,6 +117,7 @@ test('DSH Cordis plugin v0.8.0 registers 7 engineering tools, skill, /truth comm
       'truth_env_snapshot',
       'truth_inspect_python',
       'truth_verify_cli_flags',
+      'truth_verify_diff',
       'truth_verify_project',
       'truth_verify_registry',
       'truth_verify_snippet',
@@ -134,8 +136,9 @@ test('DSH Cordis plugin v0.8.0 registers 7 engineering tools, skill, /truth comm
   const statusReply = await mock.registeredCommands.get('truth').handler({ rawInput: 'status' });
   assert.equal(statusReply.kind, 'success');
   const statusObj = JSON.parse(statusReply.text);
-  assert.equal(statusObj.version, '0.8.0');
-  assert.equal(statusObj.tools.length, 7);
+  assert.equal(statusObj.version, '0.9.0');
+  assert.equal(statusObj.tools.length, 8);
+  assert.equal(statusObj.readWorkerIdleMs, 60_000);
 
   const quickCheck = await mock.registeredCommands.get('truth').handler({ rawInput: 'check 运行 `npm run missing`', cwd: REPO_ROOT });
   assert.equal(JSON.parse(quickCheck.text).verdict, 'FAIL');
@@ -248,6 +251,13 @@ test('DSH Cordis plugin v0.8.0 registers 7 engineering tools, skill, /truth comm
   const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-ws-test-'));
   try {
     fs.writeFileSync(path.join(tmpWs, 'local_helper_mod.py'), 'def run_job(task_id: str, retries: int = 3): return task_id\n', 'utf8');
+    const diffReply = await mock.registeredCommands.get('truth').handler({ rawInput: 'diff', cwd: tmpWs });
+    assert.equal(JSON.parse(diffReply.text).checks[0].status, 'git_root_required');
+    const claims = await mock.registeredTools.get('truth_check').execute(
+      { draft: '全部测试通过', policy: 'strict' }, { cwd: tmpWs },
+    );
+    assert.equal(claims.verdict, 'UNKNOWN');
+    assert.equal(claims.decision, 'revise');
     const preflight = await mock.registeredTools.get('truth_check').execute(
       { check_paths: ['local_helper_mod.py'] }, { cwd: tmpWs },
     );
@@ -260,6 +270,26 @@ test('DSH Cordis plugin v0.8.0 registers 7 engineering tools, skill, /truth comm
     assert.equal(astInWs.ast_inspections[0].status, 'parsed_statically');
     assert.equal(astInWs.ast_inspections[0].symbols[0].name, 'run_job');
 
+    const reader = mock.registeredTools.get('truth_verify_project');
+    const paths = ['local_helper_mod.py', '含 空格.py'];
+    fs.writeFileSync(path.join(tmpWs, paths[1]), 'def first(): pass\n', 'utf8');
+    const initial = await reader.execute({ repo_map: true, read_files: paths }, { cwd: tmpWs });
+    assert.deepEqual(initial.repo_map.files.find((f) => f.path === paths[1]).symbols, ['first']);
+    fs.writeFileSync(path.join(tmpWs, paths[1]), 'def newer(): pass\n', 'utf8');
+    const [changed, slash, other] = await Promise.all([
+      reader.execute({ repo_map: true, read_files: paths }, { cwd: tmpWs }),
+      mock.registeredCommands.get('truth').handler({ rawInput: 'read local_helper_mod.py "含 空格.py"', cwd: tmpWs }),
+      reader.execute({ read_files: [paths[1]] }, { cwd: REPO_ROOT }),
+    ]);
+    assert.deepEqual(changed.repo_map.files.find((f) => f.path === paths[1]).symbols, ['newer']);
+    assert.match(changed.batch_read.files[1].content, /def newer/);
+    assert.deepEqual(JSON.parse(slash.text).batch_read, changed.batch_read);
+    assert.equal(other.batch_read.files[0].status, 'not_found');
+    const cancelled = new AbortController();
+    cancelled.abort();
+    await assert.rejects(reader.execute({ repo_map: true }, { cwd: tmpWs, signal: cancelled.signal }), /cancelled/);
+    const boundaries = await reader.execute({ read_files: ['.env', '../outside.py', 'local_helper_mod.py'] }, { cwd: tmpWs });
+    assert.deepEqual(boundaries.batch_read.files.map((f) => f.status), ['blocked_sensitive_or_ignored', 'blocked_outside_workspace', 'ok']);
     // Verify local `.venv` Python executable discovery prefers workspace `.venv` when present
     const fakeVenvBin = process.platform === 'win32'
       ? path.join(tmpWs, '.venv', 'Scripts', 'python.exe')
@@ -278,4 +308,50 @@ test('DSH Cordis plugin v0.8.0 registers 7 engineering tools, skill, /truth comm
   assert.equal(mock.registeredSkills.size, 0);
   assert.equal(mock.registeredCommands.size, 0);
   assert.equal(mock.promptContexts.size, 0);
+});
+
+
+test('disabling the read worker keeps one-shot project results identical', async () => {
+  const regular = createMockCordisContext();
+  const session = createMockCordisContext();
+  plugin.apply(regular.ctx, { readWorkerIdleMs: 0 });
+  plugin.apply(session.ctx, {});
+  try {
+    const read = (host, args) => host.registeredTools.get('truth_verify_project').execute(args, { cwd: REPO_ROOT });
+    for (const args of [
+      { read_files: ['README.md', 'rules/AGENTS.md'] },
+      { repo_map: true, read_files: ['hooks.json'] },
+      { summary_only: true },
+      { check_scripts: ['test:dsh', 'missing'], read_files: ['plugin.json'] },
+    ]) {
+      assert.deepEqual(await read(session, args), await read(regular, args));
+    }
+  } finally {
+    session.ctx.disposeAll();
+    regular.ctx.disposeAll();
+  }
+});
+
+test('read session recovers from idle expiry, supports cancellation and closes on unload', async () => {
+  const mock = createMockCordisContext();
+  plugin.apply(mock.ctx, {});
+  const status = await mock.registeredCommands.get('truth').handler({ rawInput: 'status' });
+  mock.ctx.disposeAll();
+  const python = JSON.parse(status.text).pythonExe;
+  const script = path.join(REPO_ROOT, 'skills/cs-deep-verify/scripts/verify_project.py');
+  const reader = createProjectReader(script, 30);
+  const read = (signal) => reader.request(python, REPO_ROOT, { read_files: ['hooks.json'] },
+    { timeoutMs: 5000, signal }, () => assert.fail('unexpected one-shot fallback'));
+  try {
+    const first = await read();
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const abort = new AbortController();
+    const pending = read(abort.signal);
+    queueMicrotask(() => abort.abort());
+    await assert.rejects(pending, /cancelled/);
+    assert.deepEqual(await read(), first);
+  } finally {
+    reader.dispose();
+  }
+  await assert.rejects(read(), /cancelled/);
 });

@@ -1,7 +1,7 @@
 {
   "name": "cs-truth-guard",
-  "version": "0.8.0",
-  "description": "Preflight Python snippets, project claims and explicitly requested CLI or registry checks in one truth_check request. Includes a DeepSeek Harness plugin.",
+  "version": "0.9.0",
+  "description": "Check Python and project claims, Git worktree changes, and delivery statements against recorded test, build and remote observations. Includes a DeepSeek Harness plugin.",
   "type": "module",
   "main": "./dsh/index.js",
   "exports": {
@@ -25,14 +25,14 @@
   ],
   "scripts": {
     "test:dsh": "node --test tests/test_dsh_plugin.mjs",
-    "check:dsh": "node --check dsh/index.js && node --check tests/test_dsh_plugin.mjs"
+    "check:dsh": "node --check dsh/index.js && node --check dsh/project-reader.js && node --check tests/test_dsh_plugin.mjs"
   },
   "dsh": {
     "id": "cs-truth-guard",
     "name": "CS & Engineering Truth Guard",
-    "version": "0.8.0",
+    "version": "0.9.0",
     "repo": "Yokiil/cs-truth-guard",
-    "permissions": "只读工作区清单/路径核验、本地 Python/AST/CLI 自省子进程与公开注册表 (GitHub/PyPI/npm/URL/arXiv) HTTPS 核验",
+    "permissions": "只读 Git 工作树、交付记录及工程清单，本地 Python/AST/CLI 自省子进程与公开注册表 (GitHub/PyPI/npm/URL/arXiv) HTTPS 核验",
     "bundle": {
       "patch": "./cordis.patch.yml"
     }

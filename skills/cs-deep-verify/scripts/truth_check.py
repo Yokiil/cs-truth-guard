@@ -13,17 +13,18 @@ from functools import cache
 from typing import Any
 
 
-@cache
-def _script(name: str):
-    """Load only the requested bundled scripts, even when called from a different workspace."""
-    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+_contract_path = Path(__file__).with_name("truth_contract.py")
+_contract_key = "_cs_truth_guard_truth_contract"
+if _contract_key in sys.modules:
+    contract = sys.modules[_contract_key]
+else:
+    _cspec = importlib.util.spec_from_file_location(_contract_key, _contract_path)
+    assert _cspec is not None and _cspec.loader is not None
+    contract = importlib.util.module_from_spec(_cspec)
+    sys.modules[_contract_key] = contract
+    _cspec.loader.exec_module(contract)
 
-
-contract = _script("truth_contract")
+_script = contract.load_script
 REGISTRIES = {"arxiv", "openalex", "doi", "pypi", "npm", "github", "url"}
 INLINE_FLAGS = re.compile(r"`(?P<command>[A-Za-z][\w.-]*[ \t]+[^`\n]+)`")
 
@@ -39,6 +40,10 @@ def truth_check(
     check_deps: list[str] | None = None,
     commands: list[str] | None = None,
     registry_checks: list[dict[str, str]] | None = None,
+    diff: bool = False,
+    since: str | None = None,
+    require: list[str] | None = None,
+    policy: str = "balanced",
 ) -> dict[str, Any]:
     """Draft text is data, never permission to execute a command or perform a network request."""
     root = root.resolve()
@@ -55,7 +60,11 @@ def truth_check(
     )):
         raise ValueError("Expected registry_checks entries with a supported registry and non-empty query")
 
-    checks = []
+    delivery = _script("delivery_claims")
+    if require is not None and not isinstance(require, list):
+        raise ValueError("require must be a list of evidence kinds")
+    checks = delivery.check(root, ledger=_script("truth_record"), draft=draft, require=require or [],
+                            diff=diff, since=since, policy=policy)
     if draft or code:
         snippet = _script("verify_snippet")
         blocks = list(snippet.iter_python_blocks(draft))
@@ -99,7 +108,8 @@ def truth_check(
         checks.append({"check": "registry", **verify(item["query"])})
 
     combined = contract.aggregate(c["verdict"] for c in checks)
-    return {"tool": "truth_check", "status": combined["verdict"], **combined, "checks": checks}
+    return {"tool": "truth_check", "status": combined["verdict"], **combined, "checks": checks,
+            "policy": policy, "decision": delivery.decision(checks, policy)}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -107,6 +117,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--diff", action="store_true", help="Check the final worktree vs HEAD, including new files.")
+    parser.add_argument("--since", help="Compare to a truth_record.py begin token (implies --diff).")
+    parser.add_argument("--require", choices=("tests", "build", "push"), action="append", help="Require observed evidence (repeatable).")
+    parser.add_argument("--policy", choices=("fast", "balanced", "strict"), default=None)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--json", action="store_true", help="Read request object from stdin (root is supplied separately).")
     source.add_argument("--draft", help="Inline Markdown draft.")
@@ -120,7 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.json:
-            if any((args.code, args.live, args.check_paths, args.check_scripts, args.check_deps, args.commands, args.registry)):
+            if any((args.code, args.live, args.check_paths, args.check_scripts, args.check_deps, args.commands, args.registry,
+                    args.diff, args.since, args.require, args.policy)):
                 raise ValueError("Only --root may accompany --json")
             request = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
             if not isinstance(request, dict):
@@ -128,6 +143,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             request = {
                 "draft": args.markdown.read_text(encoding="utf-8-sig") if args.markdown else args.draft or "",
+                "policy": args.policy or "balanced", "diff": args.diff, "since": args.since, "require": args.require,
                 "code": args.code, "pure_static": not args.live, "commands": args.commands,
                 "check_paths": args.check_paths, "check_scripts": args.check_scripts, "check_deps": args.check_deps,
                 "registry_checks": [{"registry": kind, "query": query} for kind, query in args.registry or []],

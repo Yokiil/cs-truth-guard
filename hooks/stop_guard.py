@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Optional Stop-lifecycle engineering & citation verification gate for cs-truth-guard (v0.8.0).
+"""Optional Stop-lifecycle engineering & citation verification gate for cs-truth-guard (v0.9.0).
 
 Scope & Guarantees (Practical CS Project First):
 1. **Python Code Block Pre-Delivery Gate (Zero-Import Pure Static)**:
@@ -13,7 +13,9 @@ Scope & Guarantees (Practical CS Project First):
 2. **Workspace Script & Path Grounding Gate (when `cwd` / `workspaceRoot` is supplied)**:
    Checks `npm/pnpm/yarn/bun run <script>` commands against `package.json["scripts"]` and
    backticked repo-relative paths inside existing top-level directories against the real workspace tree.
-3. **Dual-Authenticated arXiv Identifier Ledger Gate**:
+3. **Delivery statements**: compare positive claims to worktree-local records;
+   balanced requests corrections for contradictions, strict also for missing evidence.
+4. **Dual-Authenticated arXiv Identifier Ledger Gate**:
    When explicit `arXiv:...` identifiers are cited, verifies both structured JSON payload
    (`tool == "verify_registry"`, `registry == "arxiv"`, `status == "found"`) and transcript
    call-site provenance (blocking `read_file` / `echo` spoofing).
@@ -416,6 +418,7 @@ def evaluate_stop_payload(
     payload: dict[str, Any],
     strict_turn_only: bool = False,
     project_root: Path | None = None,
+    policy: str = "balanced",
 ) -> dict[str, str]:
     if payload.get("continuationActive"):
         return _allow()
@@ -457,8 +460,21 @@ def evaluate_stop_payload(
     ws_root = project_root or (Path(str(raw_cwd)) if isinstance(raw_cwd, str) and raw_cwd.strip() else None)
     eng_problems = _check_engineering_code_and_project_claims(last_assistant_text, ws_root)
 
+    # Completion statements are compared with local observations, never assistant/tool prose.
+    delivery = _load_helper_script("delivery_claims", "delivery_claims.py")
+    delivery_problems = []
+    if delivery.parse(last_assistant_text):
+        if ws_root is None or not ws_root.is_dir():
+            if policy == "strict":
+                delivery_problems.append("workspace_unavailable")
+        else:
+            ledger = _load_helper_script("truth_record", "truth_record.py")
+            claims = delivery.check(ws_root, ledger=ledger, draft=last_assistant_text, policy=policy)
+            delivery_problems = [f"{c['claim']['kind']}: {c['status']}" for c in claims
+                                 if delivery.decision([c], policy) == "revise"]
+
     matches = list(ARXIV_CITE_RE.finditer(last_assistant_text))
-    if not matches and not eng_problems:
+    if not matches and not eng_problems and not delivery_problems:
         return _allow()
 
     unverified_ids: list[str] = []
@@ -482,10 +498,13 @@ def evaluate_stop_payload(
                 seen_unverified.add(norm_id)
                 unverified_ids.append(norm_id)
 
-    if not unverified_ids and not eng_problems:
+    if not unverified_ids and not eng_problems and not delivery_problems:
         return _allow()
 
     reasons: list[str] = []
+    if delivery_problems:
+        reasons.append("Delivery claim(s): " + ", ".join(delivery_problems) +
+                       ". Correct the statement or explicitly say what was not verified.")
     if eng_problems:
         reasons.append(
             "Code/Project verification failure(s) in final response: "
@@ -513,19 +532,21 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
-    parser = argparse.ArgumentParser(description="Stop-lifecycle arXiv identifier ledger gate.")
+    parser = argparse.ArgumentParser(description="Stop-lifecycle engineering, delivery evidence and citation gate.")
     parser.add_argument(
         "--strict-turn",
         action="store_true",
         help="Require verification evidence within the current user turn rather than reusing session ledger.",
     )
+    parser.add_argument("--policy", choices=("fast", "balanced", "strict"),
+                        default=os.environ.get("CS_TRUTH_GUARD_POLICY", "balanced"))
     args = parser.parse_args(argv)
     strict_turn = args.strict_turn or (os.environ.get("CS_TRUTH_GUARD_STRICT_TURN") == "1")
 
     try:
         raw_in = sys.stdin.read()
         payload = json.loads(raw_in) if raw_in.strip() else {}
-        result = evaluate_stop_payload(payload, strict_turn_only=strict_turn)
+        result = evaluate_stop_payload(payload, strict_turn_only=strict_turn, policy=args.policy)
     except Exception:
         result = _allow()
 

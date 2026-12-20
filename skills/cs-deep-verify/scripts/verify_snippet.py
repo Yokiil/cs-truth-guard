@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Zero-candidate-execution Python snippet syntax, import, attribute & call-signature verifier (v0.8.0).
+"""Zero-candidate-execution Python snippet syntax, import, attribute & call-signature verifier (v0.9.0).
 
 Catches common LLM code-generation hallucinations BEFORE handing a script to the user,
 without executing a single line of the candidate snippet:
@@ -45,10 +45,15 @@ from typing import Any
 
 
 # Standalone CLI and file-based host loaders need the same bundled contract.
-_contract_spec = importlib.util.spec_from_file_location("truth_contract", Path(__file__).with_name("truth_contract.py"))
-assert _contract_spec is not None and _contract_spec.loader is not None
-contract = importlib.util.module_from_spec(_contract_spec)
-_contract_spec.loader.exec_module(contract)
+_contract_key = "_cs_truth_guard_truth_contract"
+if _contract_key in sys.modules:
+    contract = sys.modules[_contract_key]
+else:
+    _contract_spec = importlib.util.spec_from_file_location(_contract_key, Path(__file__).with_name("truth_contract.py"))
+    assert _contract_spec is not None and _contract_spec.loader is not None
+    contract = importlib.util.module_from_spec(_contract_spec)
+    sys.modules[_contract_key] = contract
+    _contract_spec.loader.exec_module(contract)
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 PY_INSPECT_PATH = SCRIPT_DIR / "py_inspect.py"
@@ -82,6 +87,45 @@ BAD_EXAMPLE_RE = re.compile(
     r"[^。；;\n`]{0,40}\s*$", re.IGNORECASE,
 )
 BAD_MARKER_RE = re.compile(r"#\s*(?:❌|✗|(?:BAD|WRONG|SyntaxError|TypeError|AttributeError|ImportError)\b)", re.I)
+
+BUILTIN_LITERAL_TYPES: dict[str, type] = {
+    "str": str,
+    "bytes": bytes,
+    "bytearray": bytearray,
+    "list": list,
+    "dict": dict,
+    "set": set,
+    "frozenset": frozenset,
+    "tuple": tuple,
+}
+
+
+def _infer_builtin_receiver_type(expr: ast.AST, shadowed: set[str]) -> str | None:
+    """Return `builtins.<type>` ONLY when `expr` is syntactically guaranteed to produce that builtin object."""
+    if isinstance(expr, ast.JoinedStr):
+        return "builtins.str"
+    if isinstance(expr, ast.Constant):
+        if isinstance(expr.value, str):
+            return "builtins.str"
+        if isinstance(expr.value, bytes):
+            return "builtins.bytes"
+        return None
+    if isinstance(expr, (ast.List, ast.ListComp)):
+        return "builtins.list"
+    if isinstance(expr, (ast.Dict, ast.DictComp)):
+        return "builtins.dict"
+    if isinstance(expr, (ast.Set, ast.SetComp)):
+        return "builtins.set"
+    if isinstance(expr, ast.Tuple):
+        return "builtins.tuple"
+    if (
+        isinstance(expr, ast.Call)
+        and isinstance(expr.func, ast.Name)
+        and expr.func.id in BUILTIN_LITERAL_TYPES
+        and expr.func.id not in shadowed
+    ):
+        return f"builtins.{expr.func.id}"
+    return None
 
 
 def iter_python_blocks(text: str):
@@ -140,6 +184,8 @@ def _static_exports(tree: ast.Module) -> set[str] | None:
                     names.add(alias.asname or alias.name)
         elif isinstance(node, ast.Assign):
             for target in node.targets:
+                if isinstance(target, ast.Name) and target.id == "__all__" and isinstance(node.value, (ast.List, ast.Tuple)):
+                    names.update(item.value for item in node.value.elts if isinstance(item, ast.Constant) and isinstance(item.value, str))
                 if isinstance(target, ast.Name):
                     names.add(target.id)
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
@@ -411,10 +457,33 @@ def verify_python_code(
             return
         full_dotted = f"{parent_dotted}.{attr_name}"
 
-        # 1. Pure static mode: inspect parent module .py AST if unambiguous
+        # 1. Builtin container/string types are always in-process and side-effect-free to inspect
+        if parent_dotted.startswith("builtins."):
+            bname = parent_dotted.split(".", 1)[1]
+            bcls = BUILTIN_LITERAL_TYPES.get(bname)
+            if bcls is not None:
+                if not hasattr(bcls, attr_name):
+                    pub = [n for n in dir(bcls) if not n.startswith("_")]
+                    close = difflib.get_close_matches(attr_name, pub, n=6, cutoff=0.45)
+                    issues.append({
+                        "kind": origin_kind,
+                        "line": lineno,
+                        "symbol": full_dotted,
+                        "missing_attribute": attr_name,
+                        "closest_real_attributes": close,
+                    })
+                return
+
+        # 1b. Pure static mode: inspect parent module .py AST if unambiguous
         if pure_static:
             spec = _static_find_spec(full_dotted, isolated_paths)
             if spec is not None:
+                return
+            # Dynamic stdlib exports (re.I, os.replace, hashlib.sha256, etc.) may
+            # not occur as top-level assignments. Read only an already loaded
+            # module dictionary; do not import a module or invoke __getattr__.
+            loaded = sys.modules.get(parent_dotted)
+            if parent_dotted in STDLIB_NAMES and loaded is not None and attr_name in vars(loaded):
                 return
             exports = _exports(parent_dotted)
             if exports is not None:
@@ -563,13 +632,19 @@ def verify_python_code(
     for node in nodes:
         if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
             var_name = node.targets[0].id
-            if isinstance(node.value, ast.Call):
+            btype = _infer_builtin_receiver_type(node.value, locally_shadowed)
+            if btype is not None:
+                candidate_instances[var_name] = (btype, set())
+            elif isinstance(node.value, ast.Call):
                 cls_info = _resolve_constructor_class(node.value.func)
                 if cls_info is not None:
                     candidate_instances[var_name] = cls_info
         elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
             var_name = node.target.id
-            if isinstance(node.value, ast.Call):
+            btype = _infer_builtin_receiver_type(node.value, locally_shadowed)
+            if btype is not None:
+                candidate_instances[var_name] = (btype, set())
+            elif isinstance(node.value, ast.Call):
                 cls_info = _resolve_constructor_class(node.value.func)
                 if cls_info is not None:
                     candidate_instances[var_name] = cls_info
@@ -592,6 +667,19 @@ def verify_python_code(
         if target in local_functions:
             info = _static_callable_spec(tree, target)
             return (info["signature"], False) if info else None
+        if target.startswith("builtins."):
+            parts = target.split(".")
+            if len(parts) == 3 and parts[1] in BUILTIN_LITERAL_TYPES:
+                bcls = BUILTIN_LITERAL_TYPES[parts[1]]
+                method_obj = getattr(bcls, parts[2], None)
+                if method_obj is None:
+                    return None
+                raw_desc = inspect.getattr_static(bcls, parts[2], None)
+                bind_self = implicit_self and not isinstance(raw_desc, (staticmethod, classmethod))
+                try:
+                    return inspect.signature(method_obj), bind_self
+                except (ValueError, TypeError):
+                    return None
         if pure_static:
             parts = target.split(".")
             for idx in range(len(parts) - 1, max(0, len(parts) - 3), -1):
@@ -710,10 +798,17 @@ def verify_python_code(
                 if isinstance(base, ast.Name) and base.id in alias_to_target:
                     call_target = ".".join([alias_to_target[base.id], *reversed(chain)])
             elif isinstance(node.func.value, ast.Call):
-                cls_info = _resolve_constructor_class(node.func.value.func)
+                btype = _infer_builtin_receiver_type(node.func.value, locally_shadowed)
+                cls_info = (btype, set()) if btype is not None else _resolve_constructor_class(node.func.value.func)
                 if cls_info is not None and node.func.attr not in cls_info[1]:
                     _check_symbol_on_target(cls_info[0], node.func.attr, node.lineno, "attribute_not_found_on_imported_symbol")
                     call_target = f"{cls_info[0]}.{node.func.attr}"
+                    implicit_self = True
+            else:
+                btype = _infer_builtin_receiver_type(node.func.value, locally_shadowed)
+                if btype is not None:
+                    _check_symbol_on_target(btype, node.func.attr, node.lineno, "attribute_not_found_on_imported_symbol")
+                    call_target = f"{btype}.{node.func.attr}"
                     implicit_self = True
 
         if not call_target:
@@ -735,7 +830,11 @@ def verify_python_code(
             continue
         reason = _check_call(call_target, node, implicit_self)
         if reason:
-            unresolved.append({"symbol": call_target, "line": node.lineno, "reason": reason})
+            if reason == "signature_unavailable" and call_target.startswith("builtins."):
+                # Verified builtin method exists on literal/container, but CPython lacks Argument Clinic metadata.
+                skipped_builtins += 1
+            else:
+                unresolved.append({"symbol": call_target, "line": node.lineno, "reason": reason})
         else:
             checked_calls_count += 1
 

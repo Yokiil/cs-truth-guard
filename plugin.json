@@ -1,11 +1,12 @@
 {
   "name": "cs-truth-guard",
   "displayName": "CS & Engineering Truth Guard",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "repository": "https://github.com/Yokiil/cs-truth-guard",
-  "description": "Engineering preflight: one truth_check request, explicit evidence limits, Python and workspace checks, and an optional Stop gate.",
+  "description": "Engineering delivery guard: Git change review, Python and workspace checks, recorded execution evidence and an optional Stop gate.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
+    "请检查当前 Git 工作区变更，并核对交付声明是否有对应的测试和构建记录。不要自动执行构建或推送。",
     "盘点当前工程仓库的依赖清单、可用脚本命令与本机 Python/虚拟环境版本，确保方案与项目现有技术栈对齐",
     "对一段 Python 代码做零执行预检，排查语法错误、坏导入以及不存在的类属性或函数关键字参数",
     "核查一组 CLI 命令参数是否合法，并检查推荐的 GitHub 开源库是否已归档停更（Archived）及依赖包供应链信号"

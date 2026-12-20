@@ -66,5 +66,8 @@
   {"id":"mix-ok","expected":"PASS","benign":true,"request":{"draft":"运行 `npm run test`。\n```python\nimport json; json.dumps(1)\n```","commands":["git status --short"]}},
   {"id":"mix-partial","expected":"PARTIAL","request":{"check_paths":["src/app.py"],"code":"import json; json.dumps(**options)"}},
   {"id":"mix-fail","expected":"FAIL","diagnostic":"project_path_not_found","request":{"check_paths":["src/ghost.py"],"code":"import json; json.dumps(**options)"}},
+  {"id":"py-builtin-literal","expected":"PASS","benign":true,"request":{"code":"import json\nitems = []\nitems.append(' hi '.strip())\njson.dumps(items)"}},
+  {"id":"py-builtin-bad-method","expected":"FAIL","diagnostic":"attribute_not_found_on_imported_symbol","request":{"code":"items = []\nitems.push(1)"}},
+  {"id":"draft-conditional-claim","expected":"SKIPPED","benign":true,"request":{"draft":"只要全部测试通过，就可以合并代码。"}},
   {"id":"mix-empty","expected":"SKIPPED","benign":true,"request":{"draft":"二分查找的时间复杂度是多少？"}}
 ]

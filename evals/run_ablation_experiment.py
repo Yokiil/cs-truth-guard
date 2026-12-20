@@ -59,8 +59,10 @@ RAW_CACHE_PATH = RESULTS_DIR / "raw" / "ablation_runs.jsonl"
 SUMMARY_JSON_PATH = RESULTS_DIR / "ablation_summary.json"
 REPORT_MD_PATH = RESULTS_DIR / "ABLATION_REPORT.md"
 
+# Configuration identity is independent of checkout line endings. raw_sha256
+# below is still the exact byte hash of the file actually graded.
 HISTORICAL_LOGS = {
-    "b01eece8416a465405715eedf2219964a737007e1d7f1d86d3ada7389fa792a6": "v0.5.0",
+    "e7f315f8f8a081e6760ecf83980824968340d4c65487c6ddf8ff20f2dc8bf95f": "v0.5.0",
 }
 
 # Load stop_guard module directly for <2ms local Stop-hook simulation
@@ -140,8 +142,11 @@ def compute_trial_fingerprint(
     if use_tools:
         sources = [PY_INSPECT_SCRIPT, VERIFY_REGISTRY_SCRIPT, PY_INSPECT_SCRIPT.with_name("truth_contract.py")]
         if group == "G3_Full_Guard":
-            sources.extend([STOP_GUARD_SCRIPT, PY_INSPECT_SCRIPT.with_name("verify_project.py"),
-                            PY_INSPECT_SCRIPT.with_name("verify_snippet.py")])
+            sources.append(STOP_GUARD_SCRIPT)
+            sources.extend(PY_INSPECT_SCRIPT.with_name(name) for name in (
+                "verify_project.py", "verify_snippet.py", "truth_check.py", "verify_diff.py",
+                "delivery_claims.py", "truth_record.py",
+            ))
         material["source_sha256"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in sources}
     digest = hashlib.sha256(json.dumps(material, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
     return digest[:16]
@@ -1105,11 +1110,12 @@ def main(argv: list[str] | None = None) -> int:
 
     summary = aggregate_metrics(ordered_records)
     mismatches = sum(r.get("config_fingerprint") != expected_fps[(r["group"], r["case_id"])] for r in ordered_records)
-    log_hash = hashlib.sha256(RAW_CACHE_PATH.read_bytes()).hexdigest()
+    raw_bytes = RAW_CACHE_PATH.read_bytes()
+    log_hash = hashlib.sha256(raw_bytes.replace(b"\r\n", b"\n")).hexdigest()
     summary["provenance"] = {
         "mode": "offline regrade" if args.regrade_only else "live / cached",
         "configuration": HISTORICAL_LOGS.get(log_hash, "unverified" if mismatches else "matching fingerprints"),
-        "raw_sha256": log_hash,
+        "raw_sha256": hashlib.sha256(raw_bytes).hexdigest(),
         "mismatches": mismatches,
     }
     if mismatches:
